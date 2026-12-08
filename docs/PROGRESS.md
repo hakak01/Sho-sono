@@ -24,6 +24,27 @@
 9. Push the real rod into the foam at the centre: on the screen the needle should enter the skin there. Right trigger injects as before.
 10. EXIT MR. Enter MR again: the block should come back by itself (Block tab says "Quest anchor: found"). Then check Enter VR still works as before.
 
+## 2026-12-08 (S2 of the MR plan)
+- Section 0 (problems from the S1 headset test) was left empty in the request: treated as "none". The "I stand at the patient's back / side / front" setting is dropped (SPEC.md).
+- New files: js/mr/config.js (all S2 constants, tunable ones marked), probecalmath.js and pressmath.js (pure maths), probecal.js (wizard); tests probecalmath, pressmath and pressengine (loads the engine from index.html).
+- Probe face calibration: new Probe tab in the MR panel. Step A (marker to the head) + step B (turned 180°), average of the two, A/B difference in mm and degrees (good ≤ 3 mm and 3°, red above 5). B not turned is refused. Probe check: centre error (mm) and angle error (degrees). Saved per controller in 'sono-mr-v1'.
+- In MR the calibrated matchbox face is the probe (own One Euro filter). Marker dot = LEFT of the screen. Without a calibration the old handle pose stays.
+- Real contact: each image column has contact when the real face there is ≤ 2 mm above the foam. Lifting loses the image; heel-toe loses one side. The image starts at the virtual skin (gel up to 2 cm).
+- Pressure (0–12 mm below the foam top): bar on the monitor (light / firm); the top 2.5 cm of tissue is squeezed (s(t) mapping inside render, also for the needle, speckle and labels); veins flatten along the beam and close (4 mm when superficial, more when deeper); arteries stay round and keep pulsing; a closed vein is still a vein for the needle. Coach hint "Ease the pressure: you are hiding the veins."
+- Checks done here: 48 Node tests pass (23 new for S2, incl. the engine test). Without MR the engine gives byte-identical images to S1 (21 frames, all 7 cases). Headless Chromium phone size: loads, image drawn, no console errors, three.js fetched once. With Meta's WebXR emulator (IWER 2.9.2, Quest 3): VR enters and exits with no errors; in MR: Probe tab, step A, step B refused when not turned, step B turned, save (A/B 0.0 mm, 0.0° in the emulator), probe check (2.0 mm for a box placed 2 mm off), contact → image, 5 mm up → no image, heel-toe 12° → right fifth of the image black, pressing 10 mm on the interscalene case → pressure bar "10 mm · firm" and the vein hint; no console errors. Not yet tried on the real headset.
+
+## Headset test list (S2)
+1. Open https://hakak01.github.io/Sho-sono/ in the Quest browser, Enter MR. The block should come back by itself (Block tab: "Quest anchor: found"). If not, calibrate the block first (S1 list, step 5).
+2. MR panel → Probe tab → "Calibrate probe". Step A: rest the matchbox flat on the cross, long side on the line, pen dot towards the head end (sticker 1). Don't press, let go with the other hand, pull the LEFT trigger, keep still until it buzzes.
+3. Step B: turn it 180° (dot towards the foot end), same place, LEFT trigger. Note the A/B numbers (aim: 3 mm and 3° or less). Press A to save. If it says LARGE, press the trigger and do A and B again.
+4. Probe check: rest it on the cross, dot to the head, LEFT trigger. Note the centre error and angle error (aim 3 mm and 3° or less).
+5. Look at the screen while the matchbox rests on the foam: you should see an image. The orange dot (top left of the screen) should be the end with your pen dot.
+6. Lift the probe slowly: about 2 mm up the image should go black ("Bring the probe to the skin").
+7. Rock the probe heel-toe (lift one end): that side of the image should go black while the other side stays.
+8. Change the case ("Next case" button or press the left stick) until the screen says INTERSCALENE. Press gently, then firmly into the foam. Watch the pressure bar (light / firm). The internal jugular vein should flatten and close; the carotid should stay round and pulse. With firm pressure the hint says "Ease the pressure: you are hiding the veins."
+9. Slide and turn the probe on the foam: does the image move the way your hand moves? Note any lag or jitter.
+10. Push the rod in under the probe as in S1 (needle in the image, right trigger injects). EXIT MR, then check Enter VR still works as before. Note anything that felt wrong (tunable numbers are in js/mr/config.js).
+
 ## Next
-- Owner runs the headset test list and reports problems.
-- Then S2: probe face calibration (matchbox), lift-off, pressure, gel; "I stand at the patient's back / side / front" setting.
+- Owner runs the S2 headset test list and reports problems (write them in section 0 of the next request).
+- Then S3: needle in MR shown on the image only when in the beam; strictness setting for the in-beam check; vibration on bone / nerve / vessel; tracking-loss warning (js/mr/trackguard.js is already copied).

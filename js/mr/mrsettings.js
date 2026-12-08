@@ -1,16 +1,18 @@
 // MR settings and calibrations, saved in this browser (localStorage 'sono-mr-v1'). All lengths in METRES (room = MR 'local-floor').
 // The knee app's key ('knee-mr-settings-v1') is only ever READ (js/mr/rodmath.js kneeRodFromText); it is never written here.
 import { emptyRod } from './rodmath.js';
+import { emptyProbe } from './probecalmath.js';
 
 export const KEY = 'sono-mr-v1';
 
 export function defaults() {
   return {
     v: 1,
-    probeHand: 'left',      // the controller that is the probe (matchbox face from S2); the needle rod is on the OTHER controller
+    probeHand: 'left',      // the controller that is the probe (matchbox face); the needle rod is on the OTHER controller
     needleMM: 90,           // 50 | 80 | 90 (js/mr/rodmath.js NEEDLE_CM)
     look: 'ghost',          // patient look in MR: 'hidden' | 'ghost' | 'solid'
     rods: { right: emptyRod(), left: emptyRod() },   // rod calibration of each controller (grip frame)
+    probes: { left: emptyProbe(), right: emptyProbe() },   // probe face (matchbox) calibration of each controller (grip frame): c, b, u
     // block: the three stickers in the room; anchor = Quest persistent anchor at sticker 1, rel = the stickers in its frame
     block: { has: false, date: '', p1: [0, 0, 0], p2: [0, 0, 0], p3: [0, 0, 0], warnings: [],
       anchorId: '', relHas: false, rel: { p1: [0, 0, 0], p2: [0, 0, 0], p3: [0, 0, 0] } },

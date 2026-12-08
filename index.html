@@ -524,7 +524,7 @@ const SIM = (() => {
     const M = 1.6; GLO = [x0 - M, y0 - M, z0 - M]; GN = [Math.ceil((x1 - x0 + 2 * M) / GH) + 1, Math.ceil((y1 - y0 + 2 * M) / GH) + 1, Math.ceil((z1 - z0 + 2 * M) / GH) + 1];
     const cells = new Map();
     for (let s = 0; s < NSEG; s++) {
-      const o = s * 10, c = CH[SEG[o + 9]], m = c.r + (c.cls <= 2 ? 0.55 : /axillary nerve|posterior circumflex humeral artery/.test(c.name) ? 0.9 : 0.06);
+      const o = s * 10, c = CH[SEG[o + 9]], m = c.r + (c.cls <= 2 ? 0.55 : /axillary nerve|posterior circumflex humeral artery/.test(c.name) ? 0.9 : c.cls === 5 ? c.r * 0.6 + 0.06 : c.cls === 4 ? c.r * 1.2 + 0.06 : 0.06);   // MR: room for flattened veins (wider) and round arteries in squeezed tissue
       const ax = SEG[o], ay = SEG[o + 1], az = SEG[o + 2], bx = ax + SEG[o + 3], by = ay + SEG[o + 4], bz = az + SEG[o + 5];
       const i0 = Math.floor((Math.min(ax, bx) - m - GLO[0]) / GH), i1 = Math.floor((Math.max(ax, bx) + m - GLO[0]) / GH);
       const j0 = Math.floor((Math.min(ay, by) - m - GLO[1]) / GH), j1 = Math.floor((Math.max(ay, by) + m - GLO[1]) / GH);
@@ -802,9 +802,16 @@ const SIM = (() => {
       const c = CH[NEARC[m]], d = NEARD[m];
       if (c.cls === 4) {           // artery
         const r = c.r * pf;
-        if (d < r) { LNAME = c.name; LCHAIN = c.id; return T.ART; }
-        if (d < r + Math.max(0.025, c.r * 0.12)) { LNAME = c.name + ' (wall)'; LCHAIN = c.id; return T.ARTW; }
+        const da = VC_ON && CMP_P > 0 && d < r * 2.2 ? arteryMR(m, x, y, z, d) : d;   // MR: stays round in the squeezed tissue
+        if (da < r) { LNAME = c.name; LCHAIN = c.id; return T.ART; }
+        if (da < r + Math.max(0.025, c.r * 0.12)) { LNAME = c.name + ' (wall)'; LCHAIN = c.id; return T.ARTW; }
       } else if (c.cls === 5) {    // vein
+        if (VC_ON) {               // MR: flattened along the beam by the probe pressure (render only; the needle sees the round vein)
+          const k = veinMR(m, c, x, y, z, d);
+          if (k === 1) { LNAME = c.name; LCHAIN = c.id; return T.VEIN; }
+          if (k === 2) { LNAME = c.name + ' (wall)'; LCHAIN = c.id; return T.ARTW; }
+          continue;
+        }
         if (d < c.r) { LNAME = c.name; LCHAIN = c.id; return T.VEIN; }
         if (d < c.r + 0.02) { LNAME = c.name + ' (wall)'; LCHAIN = c.id; return T.ARTW; }
       } else if (c.cls === 6) {    // spinal canal
@@ -839,6 +846,43 @@ const SIM = (() => {
     return -1;
   }
   let AXN_C = null, AXN2_C = null, PCHA_C = null;
+  // ---------- MR pressure (opt.real): tissue compression and vein flattening ----------
+  // Same formulas as js/mr/pressmath.js (tissueDepth, imageDepth, veinClosure, veinPart); tests/pressengine.test.mjs checks they agree.
+  let CMP_P = 0, CMP_D = 2.5;                                       // press (cm) and squeezed depth Dc (cm) of this frame
+  let VC_ON = false, VC_P = 0, VC_S = 0, VC_MAX = 0, VC_RL = null;   // vein flattening on, press (mm), tissue depth of the sample, most closed vein
+  function tissueDepth(t, p, Dc) { if (!(p > 0) || t <= 0) return t; const q = Math.min(p, Dc * 0.95); return t < Dc - q ? t * Dc / (Dc - q) : t + q; }
+  function imageDepth(s, p, Dc) { if (!(p > 0) || s <= 0) return s; const q = Math.min(p, Dc * 0.95); return s < Dc ? s * (Dc - q) / Dc : s - q; }
+  // Arteries are not squeezed: measure the offset along the beam in IMAGE depth (imageDepth of the sample minus that of
+  // the artery centre), so the artery looks round in the image (it moves up with the tissue and keeps pulsing).
+  function arteryMR(m, x, y, z, d) {
+    nearInfo(m);
+    const bt = BX * CTX + BY * CTY + BZ * CTZ;
+    const qx = BX - CTX * bt, qy = BY - CTY * bt, qz = BZ - CTZ * bt, ql = Math.sqrt(qx * qx + qy * qy + qz * qz);
+    if (ql < 0.2) return d;      // the artery runs along the beam
+    const db = ((x - CQX) * qx + (y - CQY) * qy + (z - CQZ) * qz) / ql, dp2 = Math.max(0, d * d - db * db);
+    const dbb = db * ql;         // offset along the beam itself (tissue depth of the sample minus that of the centre)
+    const k = Math.abs(dbb) > 1e-4 ? (imageDepth(VC_S, CMP_P, CMP_D) - imageDepth(VC_S - dbb, CMP_P, CMP_D)) / dbb : (VC_S < CMP_D ? (CMP_D - CMP_P) / CMP_D : 1);
+    return Math.sqrt(db * db * k * k + dp2);
+  }
+  // 1 = lumen, 2 = wall, 0 = neither. The vein becomes an ellipse: thinner along the beam, wider across, closed at full closure.
+  function veinMR(m, c, x, y, z, d) {
+    if (d > c.r * 1.6 + 0.03) return 0;
+    nearInfo(m);
+    const R = VC_RL, bt = BX * CTX + BY * CTY + BZ * CTZ;
+    let qx = BX - CTX * bt, qy = BY - CTY * bt, qz = BZ - CTZ * bt; const ql = Math.sqrt(qx * qx + qy * qy + qz * qz);
+    let db = 0, dp = d, cl = 0;
+    if (ql > 0.2) {             // the beam crosses the vein: flatten along the beam (across the vein's course)
+      qx /= ql; qy /= ql; qz /= ql;
+      db = (x - CQX) * qx + (y - CQY) * qy + (z - CQZ) * qz; dp = Math.sqrt(Math.max(0, d * d - db * db));
+      const depth = VC_S - db * ql;                                  // vein centre below the skin (cm)
+      cl = Math.min(1, Math.max(0, VC_P / (R.vCloseMM + R.vPerCmMM * Math.max(0, depth - R.vSupCm))));
+    }
+    if (d < c.r && cl > VC_MAX) VC_MAX = cl;
+    const rb = c.r * (1 - cl), ra = c.r * (1 + Math.min(0.6, R.vWiden) * cl);
+    if (rb > 1e-4 && db * db / (rb * rb) + dp * dp / (ra * ra) < 1) return 1;
+    const wb = rb + 0.02, wa = ra + 0.02;
+    return db * db / (wb * wb) + dp * dp / (wa * wa) < 1 ? 2 : 0;
+  }
   const PNAME_IS_SCALENE = [];
   function acjCode(x, y, z, bc) {
     const A = LM.acj;
@@ -988,14 +1032,21 @@ const SIM = (() => {
     BX = bx; BY = by; BZ = bz; DEF_DIR = [bx, by, bz];
     const N = W * H;
     if (!fbD || fbD.length !== N) { fbD = new Float32Array(N); fbS = new Float32Array(N); fbRe = new Float32Array(N); fbIm = new Float32Array(N); fbT = new Float32Array(N); fbE = new Float32Array(N); }
-    const gap = skinEntry(px, py, pz, bx, by, bz, -1.5, 2.5);
+    // MR (opt.real, from js/mr/pressmath.js): the REAL probe face decides which columns touch the foam (lift-off, heel-toe);
+    // the virtual skin decides where each column's image starts (gaps up to gelCm count as gel); the press squeezes the top tissue.
+    const RL = opt.real || null;
+    const gap = RL ? skinEntry(px, py, pz, bx, by, bz, -3, 2.5) : skinEntry(px, py, pz, bx, by, bz, -1.5, 2.5);
     const info = { contact: false, gap };
-    if (gap === null || gap > 1.6) {
+    CMP_P = RL && RL.any ? Math.min(RL.pressCm || 0, RL.dcCm * 0.95) : 0; CMP_D = RL ? RL.dcCm : 2.5;
+    if (RL ? !RL.any : (gap === null || gap > 1.6)) {
       for (let i = 0; i < N; i++) { data[i * 4] = data[i * 4 + 1] = data[i * 4 + 2] = 4; data[i * 4 + 3] = 255; codes[i] = 0; }
       return info;
     }
     info.contact = true;
-    const shift = gap > 0 ? gap : 0; info.shift = shift;
+    const shift = RL ? (gap === null ? 0 : Math.min(gap, RL.gelCm)) : (gap > 0 ? gap : 0); info.shift = shift;
+    if (RL) { info.pressCm = CMP_P; info.dcCm = CMP_D; }
+    VC_ON = !!RL; VC_P = RL ? RL.pressMM : 0; VC_MAX = 0; VC_RL = RL;
+    let nOnCols = 0;
     const gain = opt.gain === undefined ? 1 : opt.gain;
     let nOn = false, nax = 0, nay = 0, naz = 0, ndx = 0, ndy = 0, ndz = 0, nlen = 0, nSpec = 0;
     if (needle) {
@@ -1015,7 +1066,9 @@ const SIM = (() => {
       prepRay(sx, sy, sz, bx, by, bz, -6, depth + 2.6);
       let ce = null;
       for (let k = 0; k < NH; k++) if (TPART[HTRI[k]] === SKIN && HF[k] > 0) { ce = HT[k]; break; }
-      const lift = ce === null || ce > 1.0 || ce < -2.5;
+      const fx = (i + 0.5) / W, g = ce === null ? null : shift + ce;   // g = this column's gap to the virtual skin (cm)
+      const lift = RL ? (fx < RL.f0 || fx > RL.f1 || g === null || g > RL.gelCm || g < -3) : (ce === null || ce > 1.0 || ce < -2.5);
+      if (!lift) nOnCols++;
       const cs = lift ? 0 : ce;
       if (shifts) shifts[i] = shift + cs;
       let loss = 0, bone = -1, prev = -1, prevPart = -1, needleHit = -1, boneB = 1, lung = -1, lungT = 0;
@@ -1024,9 +1077,9 @@ const SIM = (() => {
         fbS[idx] = 0; fbD[idx] = 0;
         if (sid) sid[idx] = -1;
         if (lift) { codes[idx] = 0; fbT[idx] = -1; continue; }
-        const tl = (j + 0.5) * dzl, t = cs + tl;
+        const tl = (j + 0.5) * dzl, ts = CMP_P > 0 ? tissueDepth(tl, CMP_P, CMP_D) : tl, t = cs + ts;   // MR: image depth tl shows tissue depth ts
         const x = sx + bx * t, y = sy + by * t, z = sz + bz * t;
-        fbT[idx] = tl;
+        fbT[idx] = tl; VC_S = ts;
         if (lung >= 0) {
           const k = tl - lung;
           let v2 = 0.02 + 0.03 * vnoise(x * 9, y * 9 + time * 0.6, z * 9);
@@ -1084,6 +1137,8 @@ const SIM = (() => {
         fbD[idx] = d * gain; fbS[idx] = s * gain;
       }
     }
+    VC_ON = false;
+    if (RL) { info.contact = nOnCols > 0; info.cols = nOnCols; info.veinMax = VC_MAX; }
     speckle(probe, W, H, dxl, dzl, width, shift, shifts, opt);
     // log-like compression + colour
     const dop = opt.doppler;
@@ -1127,7 +1182,7 @@ const SIM = (() => {
         for (let j = 0; j < H; j++) {
           const idx = j * W + i, d = fbD[idx];
           if (d <= 0) { tmpR[idx] = 0; tmpI[idx] = 0; continue; }
-          const t = (j + 0.5) * dzl;
+          const tl = (j + 0.5) * dzl, t = CMP_P > 0 ? tissueDepth(tl, CMP_P, CMP_D) : tl;   // speckle moves with the squeezed tissue
           const ix = Math.floor((sx + bx * t) / CELL), iy = Math.floor((sy + by * t) / CELL), iz = Math.floor((sz + bz * t) / CELL) + pass * 7919;
           const h = hashi(ix, iy, iz);
           tmpR[idx] = d * RNR[h]; tmpI[idx] = d * RNI[h];
@@ -1352,7 +1407,8 @@ const SIM = (() => {
       else if (s >= 2000) name = NAMES[s - 2000];
       else if (s >= 1000) name = CH[s - 1000].name;
       else if (PCODE[s] === T.BONE) {
-        const sh = img.shifts ? img.shifts[bi] : 0, xo = (bi + 0.5) * dxl - width / 2, t = sh + (bj + 0.5) * dzl;
+        const RL = opt.real, P = RL && RL.any ? RL.pressCm || 0 : 0;
+        const sh = img.shifts ? img.shifts[bi] : 0, xo = (bi + 0.5) * dxl - width / 2, t = sh + tissueDepth((bj + 0.5) * dzl, P, RL ? RL.dcCm : 2.5);
         const p = [probe.p[0] + probe.u[0] * xo + probe.b[0] * t, probe.p[1] + probe.u[1] * xo + probe.b[1] * t, probe.p[2] + probe.u[2] * xo + probe.b[2] * t];
         name = boneName(s, p[0], p[1], p[2]).replace(' (bone)', '');
       } else name = PARTS[s].name;
@@ -1462,6 +1518,7 @@ const SIM = (() => {
 
   return {
     init, frameLabels, get READY() { return READY; }, V, T, S, NAMES, FOOT, CASES, probeFromParams, needleFromParams, tipInPlane, render, classify, tissueName, resetState,
+    tissueDepth, imageDepth,
     skinEntry, skinNormal, insideBody, insideBone, boneAlong, skinAlong, meshOf, chainDist, chainByName,
     get PARTS() { return PARTS; }, get CH() { return CH; }, get LM() { return LM; }, get META() { return META; },
     setDir: (d) => { DEF_DIR = d; },
@@ -1711,7 +1768,8 @@ function requestUS() {
   usBusy = true; usQueued = false;
   const W = xr.active ? 176 : 240;
   const H = Math.max(40, Math.min(xr.active ? 220 : 290, Math.round(W * app.depth / FOOT)));
-  const msg = { type: 'render', w: W, h: H, probe: app.probe, needle: needleForRender(), opt: { depth: app.depth, gain: app.gain, doppler: app.doppler, time: performance.now() / 1000 }, state: stateSnapshot(), minPix: Math.round(W * H * 0.006) };
+  const real = xr.active && xr.mode === 'immersive-ar' ? mr.realOpt() : null;   // MR hook: real contact, lift-off and pressure (null = virtual skin only)
+  const msg = { type: 'render', w: W, h: H, probe: app.probe, needle: needleForRender(), opt: { depth: app.depth, gain: app.gain, doppler: app.doppler, time: performance.now() / 1000, real }, state: stateSnapshot(), minPix: Math.round(W * H * 0.006) };
   if (worker) worker.postMessage(msg);
   else setTimeout(() => {   // fallback: render on the main thread
     const img = { w: W, h: H, data: new Uint8ClampedArray(W * H * 4), code: new Uint8Array(W * H), shifts: new Float32Array(W), sid: new Int16Array(W * H) };
@@ -1745,7 +1803,8 @@ function project(p) {
   const x = V.dot(q, pr.u), z = V.dot(q, pr.b), e = V.dot(q, pr.e);
   const col = Math.floor((x + FOOT / 2) / FOOT * frameW);
   const sh = frameShifts && col >= 0 && col < frameW ? frameShifts[col] : 0;
-  return { x, d: z - sh, e };
+  const P = frameInfo.pressCm || 0;   // MR hook: pressed tissue is squeezed, so a point shows at a smaller image depth
+  return { x, d: P > 0 ? SIM.imageDepth(z - sh, P, frameInfo.dcCm) : z - sh, e };
 }
 // pick the labels to show for this case from what the frame contains
 function chooseLabels() {
@@ -1865,6 +1924,7 @@ function drawMonitor() {
   ctx.fillStyle = COL.fg; ctx.fillText(`Injected ${(att.vT + att.vW).toFixed(1)} / ${C().vol} mL`, x, y); y += 16;
   const bw = 330, tw = Math.min(1, att.vT / C().vol) * bw, ww = Math.min(1 - tw / bw, att.vW / C().vol) * bw;
   ctx.fillStyle = '#18272c'; ctx.fillRect(x, y, bw, 14); ctx.fillStyle = COL.amber; ctx.fillRect(x, y, tw, 14); ctx.fillStyle = COL.bad; ctx.fillRect(x + tw, y, ww, 14); y += 46;
+  if (xr.mode === 'immersive-ar') y = mr.drawPress(ctx, x, y, bw);   // MR hook: pressure bar (light / firm)
   ctx.font = `20px ${DISP}`; ctx.fillStyle = COL.fg;
   if (hintText) { ctx.fillStyle = hintCls === 'bad' ? COL.bad : hintCls === 'ok' ? COL.ok : COL.fg; y = wrapText(ctx, hintText, x, y, 330, 26) + 18; }
   if (att.done && lastResult) {
@@ -2425,8 +2485,10 @@ function xrUpdate(frame, dt) {
   }
   xr.handsActive = !!(xr.probeHandSrc || xr.needleHandSrc);
   // probe
-  if (xr.probeSrc) {
-    const byHandle = xr.penProbe || isMR;   // MR (until S2): the probe is held by its handle
+  const faceW = isMR ? mr.probeW() : null;   // MR hook: the calibrated matchbox face (smoothed); null = not calibrated
+  if (xr.probeSrc && faceW) setProbeW(faceW.faceW, faceW.bW, faceW.uW);
+  else if (xr.probeSrc) {
+    const byHandle = xr.penProbe || isMR;   // MR without a probe calibration: the probe is held by its handle
     const P = poseLocal(xr.probeSrc, frame, ref, byHandle);
     if (P) setProbeW(P.o.clone().addScaledVector(P.f, byHandle ? 0.075 : 0.06), P.f, P.x);
   } else if (xr.probeHandSrc) {
@@ -2462,11 +2524,11 @@ function xrUpdate(frame, dt) {
   const eA = edge(N, 4), eB = edge(N, 5);
   if (eA && !(own && own.ab)) finishAttempt();
   if (eB && !(own && own.ab)) againAttempt();
-  if (edge(Pp, 4)) {   // X: MR = put the patient back on the block; otherwise move the shoulder under the probe
+  if (edge(Pp, 4) && !(own && own.ab)) {   // X: MR = put the patient back on the block; otherwise move the shoulder under the probe (MR hook: not during a calibration step)
     if (isMR && mr.placeOnBlock(false)) { /* on the block */ }
     else if (app.probe && vp && xr.probeFaceW) placePatient(vp, xr.probeFaceW.clone());
   }
-  if (edge(Pp, 5)) { if (isMR) mr.nextLook(); else nextView(); }
+  if (edge(Pp, 5) && !(own && own.ab)) { if (isMR) mr.nextLook(); else nextView(); }
   if (edge(Pp, 3)) { const i = ORDER.indexOf(app.caseId); setCase(ORDER[(i + 1) % ORDER.length]); if (vp) rePlace(vp); }
   if (Pp && Pp.gamepad && Pp.gamepad.axes.length >= 4) {
     const ay = Pp.gamepad.axes[3], axx = Pp.gamepad.axes[2];
@@ -2620,6 +2682,8 @@ function uiTick(now) {
       else if (DANGER.includes(code) || c.avoid.includes(code) && code !== T.BONE) setHint(`The tip is in the ${nameP(code, nd.tip)}. Pull back before you inject.`, 'bad');
       else setHint('Tip in view. Keep advancing towards the target.');
     } else setHint('Tip in view.');
+    const vh = app.coach && xr.mode === 'immersive-ar' ? mr.veinHint(frameInfo) : '';   // MR hook: pressing the veins shut
+    if (vh && hintCls !== 'bad') setHint(vh, 'bad');
   }
   if (xr.active) drawMonitor();
 }
