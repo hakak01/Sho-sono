@@ -242,14 +242,24 @@ details summary { cursor: pointer; font-size: 0.88rem; color: var(--fg); margin-
         <h2>Quest 3</h2>
         <div class="row">
           <button class="btn primary" id="btnVR">Enter VR</button>
-          <button class="btn" id="btnAR">Passthrough</button>
+          <button class="btn" id="btnAR">Enter MR</button>
           <label style="display:flex;gap:6px;align-items:center;font-size:0.86rem"><input type="checkbox" id="optRightProbe" style="accent-color:var(--amber)"> Probe in right hand</label>
         </div>
         <div class="row" role="group" aria-label="How you hold the controllers">
           <label style="display:flex;gap:6px;align-items:center;font-size:0.86rem"><input type="checkbox" id="optPenNeedle" style="accent-color:var(--amber)"> Hold the needle like a pen</label>
           <label style="display:flex;gap:6px;align-items:center;font-size:0.86rem"><input type="checkbox" id="optPenProbe" style="accent-color:var(--amber)"> Hold the probe by its handle</label>
         </div>
-        <p class="note" id="xrMsg">Open this page in the Quest 3 browser and press Enter VR. Passthrough lets you rest the virtual shoulder on a real cushion or ball, so the probe has something to touch. VR starts in Patient view (skin only); press Y or touch View to see inside.</p>
+        <p class="note" id="xrMsg">Open this page in the Quest 3 browser and press Enter VR. Enter MR (mixed reality) puts the shoulder on your foam block: calibrate the needle rod and the block on the panel left of the screen. VR starts in Patient view (skin only); press Y or touch View to see inside.</p>
+        <details>
+          <summary>Mixed reality (MR) setup</summary>
+          <div id="mrSetup"></div>
+          <table class="keys">
+            <tr><td>MR controllers</td><td>Probe = the probe-hand controller (held by its handle). Needle = the rod on the other controller: the rod tip is the needle tip. Hands are not tracked in MR.</td></tr>
+            <tr><td>Panel</td><td>Point either controller at the MR panel (left of the screen) and pull its trigger. Squeeze the grip button while pointing at a screen to carry the screens.</td></tr>
+            <tr><td>Calibrating</td><td>Needle trigger = start / stop / record · A = next · B = cancel</td></tr>
+            <tr><td>X / Y in MR</td><td>X = put the patient back on the block · Y = patient look: hidden → ghost → solid</td></tr>
+          </table>
+        </details>
         <details>
           <summary>Controller map</summary>
           <table class="keys">
@@ -1462,8 +1472,10 @@ if (typeof module !== 'undefined') module.exports = SIM;
 if (typeof self !== 'undefined') self.SIM = SIM;
 
 </script>
+<script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }</script>
 <script type="module">
-import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import * as THREE from 'three';
+import { createMR } from './js/mr/mr.js';   // MR mode (js/mr/): needle rod + block calibration, patient on the block
 
 const SIM = window.SIM;
 const $ = (s) => document.querySelector(s);
@@ -2171,6 +2183,7 @@ function updateMeshes() {
   muscleMesh.visible = app.muscles && app.seeThrough;
   tubes.visible = app.nerves && app.seeThrough;
   boneMesh.visible = jointMesh.visible = bursaMesh.visible = lungMesh.visible = organMesh.visible = app.seeThrough;
+  if (xr.active && xr.mode === 'immersive-ar') mr.applyLook();   // MR hook: hidden / ghost / solid
 }
 
 // orbit camera (phone / desktop)
@@ -2230,21 +2243,24 @@ async function checkXR() {
     $('#btnVR').disabled = !vr; $('#btnAR').disabled = !ar;
     const onQuest = /OculusBrowser|Quest/i.test(navigator.userAgent);
     if (!vr && !ar) xrNote(onQuest ? (INSTALLED ? 'VR is not available right now. Close the app and open it again.' : 'This embedded view is blocking VR. Open the standalone copy of this page from a web link in the Quest browser.') : 'No headset found. Open this page in the Meta Quest 3 browser to use VR. Everything else works here with the sliders.', onQuest);
-    else if (INSTALLED) xrNote('Press Enter VR to scan with the controllers, or Passthrough to work over a real cushion in your room.');
+    else if (INSTALLED) xrNote('Press Enter VR to scan with the controllers, or Enter MR to work on your foam block in your room.');
     if (AUTOVR && vr) startXR('immersive-vr', true);
   } catch (e) { $('#btnVR').disabled = true; $('#btnAR').disabled = true; xrNote('VR is blocked in this view. Open the standalone copy of this page from a web link in the Quest browser.', true); }
 }
 function startXR(mode, auto) {
   if (!navigator.xr) return;
-  navigator.xr.requestSession(mode, { optionalFeatures: ['local-floor', 'hand-tracking'] }).then(async (session) => {
+  const isMR = mode === 'immersive-ar';   // MR hook
+  navigator.xr.requestSession(mode, { optionalFeatures: isMR ? ['local-floor', 'anchors'] : ['local-floor', 'hand-tracking'] }).then(async (session) => {
     renderer.xr.setReferenceSpaceType('local-floor');
     await renderer.xr.setSession(session);
     xr.active = true; xr.mode = mode; xr.placed = false; xr.session = session;
     scene.background = mode === 'immersive-ar' ? null : BG;
     room.visible = mode !== 'immersive-ar'; monitor.visible = true; panel.visible = true;
     app.viewDesktop = currentView() || 'image'; setView(VIEWS[viewStore.get('sono.viewVR')] ? viewStore.get('sono.viewVR') : 'patient');
+    if (isMR) mr.sessionStart(session);   // MR hook
     session.addEventListener('end', () => {
-      xr.active = false; xr.session = null; monitor.visible = false; panel.visible = false; room.visible = false; scene.background = BG;
+      if (isMR) mr.sessionEnd();   // MR hook
+      xr.active = false; xr.mode = null; xr.session = null; monitor.visible = false; panel.visible = false; room.visible = false; scene.background = BG;
       for (const h of handDots) h.visible = false;
       patient.position.set(0, 0, 0); patient.rotation.set(0, 0, 0); setView(app.viewDesktop || 'image');
       compute2D(); resize3D(); app.dirty = true;
@@ -2290,12 +2306,18 @@ const panelState = new Map();   // per hand: is the fingertip currently pressing
 function panelPress(id, vp) {
   if (id === 'finish') finishAttempt();
   else if (id === 'again') againAttempt();
-  else if (id === 'next') { const i = ORDER.indexOf(app.caseId); setCase(ORDER[(i + 1) % ORDER.length]); if (vp) placePatient(vp); }
+  else if (id === 'next') { const i = ORDER.indexOf(app.caseId); setCase(ORDER[(i + 1) % ORDER.length]); if (vp) rePlace(vp); }
   else if (id === 'shallower') app.depth = Math.max(2, +(app.depth - 0.5).toFixed(1));
   else if (id === 'deeper') app.depth = Math.min(8, +(app.depth + 0.5).toFixed(1));
   else if (id === 'here' && vp && xr.probeFaceW) placePatient(vp, xr.probeFaceW.clone());
-  else if (id === 'view') nextView();
+  else if (id === 'view') { if (xr.mode === 'immersive-ar') mr.nextLook(); else nextView(); }
   app.dirty = true;
+}
+// MR hook: the MR panel and the controller lasers press the touch buttons by their texture position
+function panelPressUV(uv) {
+  const i = Math.min(PANEL_BTNS.length - 1, Math.max(0, Math.floor(uv.x * PANEL_BTNS.length)));
+  panelLit = i; drawPanel(); setTimeout(() => { panelLit = -1; drawPanel(); }, 250);
+  panelPress(PANEL_BTNS[i][0], xr.lastViewer);
 }
 function checkPanel(key, tipW, vp) {
   if (!panel.visible || !tipW) { panelState.set(key, false); return; }
@@ -2336,6 +2358,12 @@ function readHand(src, frame, ref, dots) {
   return { fwd, across, palm, centre, mk, pinch, tip: J['index-finger-tip'] || null };
 }
 
+// MR hook: put the patient on the calibrated block in MR; otherwise (VR, or no block yet) in front of you as before
+function rePlace(vp, withMonitor) {
+  if (xr.mode === 'immersive-ar' && mr.placeOnBlock(withMonitor)) return;
+  placePatient(vp);
+  if (xr.mode === 'immersive-ar') mr.layoutPanels();
+}
 function placePatient(viewer, atPoint) {
   const t = viewer.transform;
   const head = new THREE.Vector3(t.position.x, t.position.y, t.position.z);
@@ -2356,6 +2384,9 @@ function placePatient(viewer, atPoint) {
   }
 }
 const inv = new THREE.Matrix4(), M = new THREE.Matrix4();
+const mr = createMR({ scene, patient, monitor, touchPanel: { mesh: panel, press: panelPressUV }, C, MX, setView,
+  exit: () => { if (xr.session) xr.session.end(); }, fonts: { disp: DISP, mono: MONO }, setupEl: document.getElementById('mrSetup'),
+  look: { skinMat, skin: skinMesh, hide: [skinMesh, boneMesh, jointMesh, bursaMesh, lungMesh, organMesh, muscleMesh, tubes] } });
 const o = new THREE.Vector3(), ax = new THREE.Vector3(), az = new THREE.Vector3(), tmp = new THREE.Vector3();
 // controller pose: pointing ray (o, x, forward) or, for the pen grip, the handle (forward = out of the bottom of the handle)
 function poseLocal(src, frame, ref, grip) {
@@ -2373,28 +2404,31 @@ function setProbeW(faceW, bW, uW) {
   const face = toLocal(faceW), b = V.norm(dirLocal(bW)), u = V.norm(V.proj(dirLocal(uW), b));
   app.probe = { p: face, u, b, e: V.norm(V.cross(u, b)) };
 }
-function setNeedleW(hubW, dW) {
+function setNeedleW(hubW, dW, lenCm = 8.9) {
   const hubL = toLocal(hubW), d = V.norm(dirLocal(dW));
   const prevEntry = app.needle && app.needle.inside ? app.needle.entry : null;
-  app.needle = finishNeedle({ tip: V.add(hubL, V.mul(d, 8.9)), dir: d, len: 8.9, entry: prevEntry });
+  app.needle = finishNeedle({ tip: V.add(hubL, V.mul(d, lenCm)), dir: d, len: lenCm, entry: prevEntry });
 }
 function xrUpdate(frame, dt) {
   const ref = renderer.xr.getReferenceSpace(); const session = frame.session;
   const vp = frame.getViewerPose(ref); if (vp) xr.lastViewer = vp;
-  if (!xr.placed && vp) { placePatient(vp); xr.placed = true; }
+  const isMR = xr.mode === 'immersive-ar';   // MR hook: panel, calibrations, block anchor, needle rod pose
+  const own = isMR ? mr.update(frame, ref, dt, vp) : null;
+  if (!xr.placed && vp) { rePlace(vp, true); xr.placed = true; }
   patient.updateMatrixWorld(); inv.copy(patient.matrixWorld).invert();
   xr.probeSrc = null; xr.needleSrc = null; xr.probeHandSrc = null; xr.needleHandSrc = null;
   for (const src of session.inputSources) {
     if (src.handedness !== 'left' && src.handedness !== 'right') continue;
-    const isProbe = src.handedness === xr.probeHand;
+    const isProbe = src.handedness === (isMR ? mr.probeHand() : xr.probeHand);
     if (src.hand) { if (isProbe) xr.probeHandSrc = src; else xr.needleHandSrc = src; }
     else if (src.gamepad && src.targetRaySpace) { if (isProbe) xr.probeSrc = src; else xr.needleSrc = src; }
   }
   xr.handsActive = !!(xr.probeHandSrc || xr.needleHandSrc);
   // probe
   if (xr.probeSrc) {
-    const P = poseLocal(xr.probeSrc, frame, ref, xr.penProbe);
-    if (P) setProbeW(P.o.clone().addScaledVector(P.f, xr.penProbe ? 0.075 : 0.06), P.f, P.x);
+    const byHandle = xr.penProbe || isMR;   // MR (until S2): the probe is held by its handle
+    const P = poseLocal(xr.probeSrc, frame, ref, byHandle);
+    if (P) setProbeW(P.o.clone().addScaledVector(P.f, byHandle ? 0.075 : 0.06), P.f, P.x);
   } else if (xr.probeHandSrc) {
     const H = readHand(xr.probeHandSrc, frame, ref, handDots[0]);
     if (H) setProbeW(H.centre.clone().addScaledVector(H.palm, 0.015), H.palm, H.fwd);     // flat hand: the probe lies under the palm
@@ -2403,7 +2437,9 @@ function xrUpdate(frame, dt) {
   if (!xr.probeHandSrc) handDots[0].visible = false;
   // needle
   let handInject = null;
-  if (xr.needleSrc) {
+  const rodW = isMR ? mr.needleW() : null;   // MR: the calibrated rod (tip = needle tip), smoothed
+  if (xr.needleSrc && rodW) setNeedleW(rodW.hubW, rodW.dirW, rodW.lenCm);
+  else if (xr.needleSrc) {
     const P = poseLocal(xr.needleSrc, frame, ref, xr.penNeedle);
     if (P) setNeedleW(P.o.clone().addScaledVector(P.f, xr.penNeedle ? 0.065 : 0.025), P.f);
   } else if (xr.needleHandSrc) {
@@ -2421,13 +2457,17 @@ function xrUpdate(frame, dt) {
   const pressed = (src, i) => !!(src && src.gamepad && src.gamepad.buttons[i] && src.gamepad.buttons[i].pressed);
   const edge = (src, i) => { if (!src) return false; let st = xr.prev.get(src); if (!st) { st = []; xr.prev.set(src, st); } const now = pressed(src, i), was = !!st[i]; st[i] = now; return now && !was; };
   const N = xr.needleSrc, Pp = xr.probeSrc;
-  const trig = handInject !== null ? handInject : pressed(N, 0);
+  const trig = handInject !== null ? handInject : pressed(N, 0) && !(own && own.trigger);   // MR: not while calibrating or pointing at a panel
   if (trig !== app.injecting) { app.injecting = trig && !att.done; updateInjectBtn(); }
-  if (edge(N, 4)) finishAttempt();
-  if (edge(N, 5)) againAttempt();
-  if (edge(Pp, 4) && app.probe && vp && xr.probeFaceW) placePatient(vp, xr.probeFaceW.clone());   // move the shoulder so its scanning window sits under the probe
-  if (edge(Pp, 5)) nextView();
-  if (edge(Pp, 3)) { const i = ORDER.indexOf(app.caseId); setCase(ORDER[(i + 1) % ORDER.length]); if (vp) placePatient(vp); }
+  const eA = edge(N, 4), eB = edge(N, 5);
+  if (eA && !(own && own.ab)) finishAttempt();
+  if (eB && !(own && own.ab)) againAttempt();
+  if (edge(Pp, 4)) {   // X: MR = put the patient back on the block; otherwise move the shoulder under the probe
+    if (isMR && mr.placeOnBlock(false)) { /* on the block */ }
+    else if (app.probe && vp && xr.probeFaceW) placePatient(vp, xr.probeFaceW.clone());
+  }
+  if (edge(Pp, 5)) { if (isMR) mr.nextLook(); else nextView(); }
+  if (edge(Pp, 3)) { const i = ORDER.indexOf(app.caseId); setCase(ORDER[(i + 1) % ORDER.length]); if (vp) rePlace(vp); }
   if (Pp && Pp.gamepad && Pp.gamepad.axes.length >= 4) {
     const ay = Pp.gamepad.axes[3], axx = Pp.gamepad.axes[2];
     if (Math.abs(ay) > 0.25) app.depth = Math.max(2, Math.min(8, app.depth - ay * dt * 2.2));   // push forward = deeper
@@ -2445,6 +2485,7 @@ function setCase(id) {
   for (const b of document.querySelectorAll('#cases button')) b.setAttribute('aria-selected', String(b.dataset.id === id));
   renderBrief(); rebuildAll(); orbitToCase();
   compute2D(); app.dirty = true;
+  if (xr.active && xr.mode === 'immersive-ar') mr.placeOnBlock(false);   // MR hook: the new case's window on the block centre
 }
 function renderBrief() {
   const b = BRIEF[app.caseId], c = C();
