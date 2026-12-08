@@ -16,7 +16,7 @@ Update docs/PROGRESS.md (what was done, what is next) and docs/SPEC.md (any deci
 ## Code layout
 - index.html: the trainer. MR code lives in js/mr/ (ES modules); index.html only has small hooks marked "MR hook".
 - Pure maths without three.js goes in js/mr/*math.js with Node tests in tests/. Run: `node --test tests/*.test.mjs`
-- MR constants (tunable) are in js/mr/config.js. The engine in index.html (render) keeps its own copy of the pressure formulas from js/mr/pressmath.js; tests/pressengine.test.mjs loads the engine and checks both agree.
+- MR constants (tunable) are in js/mr/config.js. The engine in index.html (render) keeps its own copy of the pressure formulas from js/mr/pressmath.js; tests/pressengine.test.mjs loads the engine and checks both agree. Same for the beam slice (sliceOf / sliceFade from js/mr/needlemath.js): tests/sliceengine.test.mjs.
 - MR settings: localStorage 'sono-mr-v1'. The knee app key 'knee-mr-settings-v1' is READ ONLY: never write it.
 
 ## Hosting

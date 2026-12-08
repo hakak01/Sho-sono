@@ -15,6 +15,7 @@
 - Block is flat for v1.
 - "Probe hand" in MR is a saved setting (default LEFT); the needle rod is always on the other controller. Each controller keeps its own rod calibration (settings rods.left / rods.right) and its own probe face calibration (probes.left / probes.right). VR keeps its own old "Probe in right hand" checkbox.
 - No "I stand at the patient's back / side / front" setting (dropped in S2): "Turn patient 90°" is enough.
+- Beam thickness (S3) uses the owner's numbers literally as the half-thickness of the image slice: Easy ±4 mm, Normal ±2.5 mm (default), Strict ±1.5 mm. Training levels, not claims about real probes. Before S3 the engine really drew the needle only within about ±0.9 mm of the beam centre (the ±2.5 mm was only a quick first check in the code) and "tip in view" used ±0.9 mm, so Normal is now easier than before; Strict is the closest to the old feel. One number each in js/mr/config.js BEAM.levels.
 
 ## Mixed reality (MR) mode
 Physical setup:
@@ -97,8 +98,39 @@ Pressure, tissue compression and veins (MR only):
 - Coach hint (coach on) when a vein in view is more than 70 % closed: "Ease the pressure: you are hiding the veins." Danger hints (tip in a vessel etc.) come first.
 - Without opt.real (VR, phone, MR without a probe or block calibration) the engine gives byte-identical images to S1 (checked on 21 frames, all 7 cases).
 
-### Still to build
-- S3: needle in MR shown on the image only when in the beam; strictness setting for the in-beam check; vibration on bone / nerve / vessel; tracking-loss warning (js/mr/trackguard.js is already copied).
-- S4: headset test fixes.
+### S3 (done, Dec 2026): the needle in MR
+Files: js/mr/needlemath.js (slice, plane bar, bone stop, redirections, advancing time) and puncturemath.js (foam holes), both pure maths with Node tests (tests/needlemath, puncturemath, sliceengine); config.js has the S3 constants (BEAM, HAPTIC, BONE, TRACK, PUNCT, ATTEMPT; TUNABLE ones marked); mr.js uses trackguard.js (copied unchanged in S1). index.html: engine render() + tipInPlane (slice), finishNeedle (bone stop), trackNeedle / injectStep (named vibrations), drawScreen (plane bar), Screen tab (beam buttons), and MR hooks in xrUpdate, drawMonitor, finishAttempt.
 
-Known limits: flat block matches the curved shoulder only near the window; pressing uses one average pressure for the whole image (no extra squeeze under a heel-toe end); when pressing hard the needle in the image bends a little at 2.5 cm depth (it follows the squeezed tissue); tracking error of a few mm; no bone stop feel (vibration instead, S3); holes in foam (shift / replace top layer). In MR, if the controllers are put down, the Quest may show hands as pointers; they are not tracked as hands in MR (S3 tracking guard).
+Beam thickness and partial visibility (ALL modes):
+- Setting "Beam thickness: Easy ±4 / Normal ±2.5 / Strict ±1.5 mm" (half-thickness of the slice). Saved in localStorage 'sono.beam' (all modes, not the MR key). Phone / computer: Screen & view tab. MR: Probe tab (row 2). VR uses the saved value.
+- Only the part of the shaft inside the slice shows (the engine's sliceOf: the h-range where |e(h)| ≤ half). A shaft crossing the plane shows as a short bright segment that ends before the tip (the "tip not seen" trap); an out-of-plane needle shows as a dot or short line where it crosses. Brightness: full in the middle 60 % of the slice, 0.4 at its edge (sliceFade). The engine keeps its own copy of sliceOf / sliceFade; tests/sliceengine.test.mjs checks they agree with needlemath.js and checks real images (in-plane needle seen to the tip; crossing needle stops early; 2 mm parallel offset seen in Easy and Normal, not Strict).
+- "Tip in view" (chip, hints, scoring) = the tip inside the same slice (tipInPlane with the beam half-thickness).
+- Coach plane bar under the image (coach on): a small gauge (band = the slice, dot = the tip, ±8 mm) and text, e.g. "IN BEAM · tip 1.2 mm right of beam · angle 4°". Left / right = as you look along the needle with the skin down (needle running along the probe); "short of beam / past beam" when the needle runs across the probe (out-of-plane). Angle = needle to the beam plane. Phone and VR: shown when coach is on. MR: also needs "Plane bar ON" on the Probe tab (saved in 'sono-mr-v1' planeBar, default OFF).
+
+Bone stop (all XR, message MR only):
+- The virtual needle stops just short of the bone on the rod's line (as before S3); the shaft keeps the rod's angle. New: once on bone it stays on bone until the rod tip is 1 mm short of it (BONE.releaseMM; no flicker from hand tremor) — XR only, the phone sliders are unchanged.
+- MR monitor, red, over the image: "Rod is X mm past bone, pull back" from 1 mm past the bone surface (BONE.msgMM); clears when the rod comes back. Inject stays blocked on bone ("Withdraw 1–2 mm").
+- Pleura / lung: the needle is not stopped. Crossing it shows a held warning "The needle went through the pleura: risk of pneumothorax. Withdraw now." (all modes), a red MR monitor banner while the tip is in the lung, and it counts as a complication (att.pleura: not a success, line in the result card).
+
+Vibrations (needle controller only, one system: haptic('needle') via buzz(name), values in config.js HAPTIC; VR gets the same patterns):
+- Skin entry: one light tick (0.25, 15 ms). Fascia / tendon / ligament / capsule / sheath / labrum, or a muscle entered from fat or from another muscle: one medium pop (0.55, 30 ms; at most every 0.25 s). Nerve or root: sharp strong short pulse (1.0, 35 ms) + held warning "Paraesthesia: the needle touched the …. Pull back 1–2 mm." Vessel: two quick pulses (0.7, 30 ms, 70 ms apart). Bone: one strong pulse (1.0, 80 ms), then in MR a gentle buzz (0.12, 60 ms every 50 ms) while the rod is ≥ 1 mm past the bone. Pleura / spinal canal / deep near the foramen / injecting into a vessel: 0.8, 60 ms. Coach on, tip enters the target: 0.3, 20 ms.
+- The probe controller never vibrates except during its calibration.
+- Held warnings stay 2.5 s before the usual hints come back.
+
+Tracking guard (MR, both instruments; js/mr/trackguard.js, GUARD values from the knee app: recover 0.4 s, jump > 25 mm in one frame AND > 3 m/s, frozen position 0.3 s while turning > 3°):
+- Lost (controller not seen, position only guessed after real tracking, jump, frozen position): that instrument stays where it was (needle: also its image, entry, contact; probe: also its image, contact and pressure) and turns grey (TRACK.grey). Monitor banner (amber): "Needle / Probe / Probe and needle tracking lost — keep the controller(s) in view" with the reason. While the needle is lost, inject is blocked.
+- It moves again after the tracking has been good for 0.4 s (straight to the hand, no smoothing from the frozen pose).
+- Each loss during an attempt is counted (result card).
+- Note: the emulator runs at about 10–18 frames per second, so a 10 cm step there is slower than 3 m/s and not a "jump"; on the Quest (72 Hz) it is. The emulator test used a 40 cm jump and disconnecting the controller.
+
+Foam punctures map (MR):
+- A hole is recorded when the rod tip goes more than 3 mm below the foam top over the block top (PUNCT.depthMM); the next one only after the tip came back above +1 mm. The point saved is where the rod LINE crosses the foam top (block frame, mm: a = from sticker 1 towards sticker 3, c = towards sticker 2), not the virtual skin. Holes within 2 mm of a saved one are the same hole; at most 400 (oldest dropped). Not while calibrating or while the needle is frozen.
+- Saved in 'sono-mr-v1' punctures (plus showHoles). Block tab: "Holes: SHOWN / HIDDEN" (4 mm orange dots on the block top, drawn over everything), "Clear dots (N)" — press twice within 3 s. The block text gives the count; the 2D page status too.
+
+Result card (MR only; the old scoring and lines are unchanged):
+- Second row of boxes: tip visible while advancing (TIME-based: smoothed speed into the tissue > 1 mm/s, only while the tip is under the probe), redirections (pull back > 5 mm, then advance again > 1 mm; reset when the needle leaves the skin), max probe pressure (mm, from S2), tracking losses. Notes: tracking lost N times; firm pressure. The monitor shows one MR line under "On target / Not yet on target"; the result lines on the monitor stop before the button help.
+
+### Still to build
+- S4: headset test fixes (S2 and S3 lists).
+
+Known limits: flat block matches the curved shoulder only near the window; pressing uses one average pressure for the whole image (no extra squeeze under a heel-toe end); when pressing hard the needle in the image bends a little at 2.5 cm depth (it follows the squeezed tissue); tracking error of a few mm; no real bone stop for the rod (red message + buzz instead); holes in foam (S3 map, shift / replace top layer). In MR, if the controllers are put down, the Quest may show hands as pointers; they are not tracked as hands in MR (the tracking guard freezes the instruments). The bar's left / right assumes you look along the needle from the hub.

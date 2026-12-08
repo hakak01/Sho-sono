@@ -2,6 +2,7 @@
 // The knee app's key ('knee-mr-settings-v1') is only ever READ (js/mr/rodmath.js kneeRodFromText); it is never written here.
 import { emptyRod } from './rodmath.js';
 import { emptyProbe } from './probecalmath.js';
+import { cleanPunctures } from './puncturemath.js';
 
 export const KEY = 'sono-mr-v1';
 
@@ -18,6 +19,9 @@ export function defaults() {
       anchorId: '', relHas: false, rel: { p1: [0, 0, 0], p2: [0, 0, 0], p3: [0, 0, 0] } },
     // patient on the block: extra quarter turns per case, shift (cm) towards the head end and the far side (negative = foot / near)
     patient: { turns: {}, shiftCm: { head: 0, far: 0 } },
+    // S3: holes in the foam top (block frame, mm: [a = towards sticker 3, c = towards sticker 2]) and their dots on the block
+    punctures: [], showHoles: false,
+    planeBar: false,        // S3: the coach plane bar under the image in MR (off by default; it also needs coach on)
   };
 }
 
@@ -31,7 +35,8 @@ function mergeInto(t, s) {
     if (!(k in s)) continue;
     const a = t[k], b = s[k];
     if (Array.isArray(a)) {
-      if (a.length === 3 && typeof a[0] === 'number') { if (isVec(b)) t[k] = b.slice(); }
+      if (k === 'punctures') t[k] = cleanPunctures(b);
+      else if (a.length === 3 && typeof a[0] === 'number') { if (isVec(b)) t[k] = b.slice(); }
       else if (Array.isArray(b)) t[k] = b.filter(x => typeof x === 'string');
     } else if (a && typeof a === 'object') {
       if (k === 'turns') { if (b && typeof b === 'object') for (const c of Object.keys(b)) if (Number.isFinite(b[c])) a[c] = b[c]; }
