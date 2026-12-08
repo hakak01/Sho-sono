@@ -10,16 +10,17 @@
 - Tests: `node --test tests/*.test.mjs` (Node 22 needs the file names, not the folder).
 
 ## Decisions (owner, Dec 2026)
-- Probe = LEFT controller. From S2 its tail end carries a matchbox face. Until S2 the MR probe uses the old "probe by its handle" pose.
+- Probe = LEFT controller. Its tail end carries a matchbox face (calibrated in S2). Without a probe calibration the MR probe uses the old "probe by its handle" pose.
 - Needle = RIGHT controller with the knee app's scope rod. The rod tip IS the needle tip.
 - Block is flat for v1.
-- "Probe hand" in MR is a saved setting (default LEFT); the needle rod is always on the other controller. Each controller keeps its own rod calibration (settings rods.left / rods.right). VR keeps its own old "Probe in right hand" checkbox.
+- "Probe hand" in MR is a saved setting (default LEFT); the needle rod is always on the other controller. Each controller keeps its own rod calibration (settings rods.left / rods.right) and its own probe face calibration (probes.left / probes.right). VR keeps its own old "Probe in right hand" checkbox.
+- No "I stand at the patient's back / side / front" setting (dropped in S2): "Turn patient 90°" is enough.
 
 ## Mixed reality (MR) mode
 Physical setup:
 - Thermocol block (~30 x 20 x 10 cm) on a board taped to a table, 1-2 cm soft foam on top, covered with cling film; sides taped.
-- 3 round stickers on the block top: 1 = head end, near corner (your side); 2 = head end, far corner; 3 = foot end, near corner. A cross with a 5 cm line in the middle (probe calibration, S2).
-- Probe: a matchbox taped on its narrow side to the bottom (tail end) of the left controller's handle (S2).
+- 3 round stickers on the block top: 1 = head end, near corner (your side); 2 = head end, far corner; 3 = foot end, near corner. A cross at the top centre (midpoint of stickers 2 and 3) with a 5 cm line through it, parallel to sticker 1→3 (head-to-foot), for the probe calibration.
+- Probe: a matchbox (face about 5 x 1.5 cm) taped on its narrow side to the bottom of the left controller's handle. A pen dot on one short end = orientation marker = LEFT side of the screen.
 - Needle: the knee app's rod (~12 cm past the controller) on the right controller.
 - Calibration dent (same as the knee app).
 
@@ -30,9 +31,9 @@ Settings: localStorage 'sono-mr-v1' (probe hand, needle length, look, rod calibr
 
 MR session:
 - immersive-ar, optionalFeatures ['local-floor', 'anchors'], transparent background, room hidden. Controllers only (no hand tracking in MR). VR still asks for hand tracking.
-- MR panel to your left of the ultrasound screen, 3 tabs: Needle rod / Block / Patient, and a red EXIT MR button. Point either controller at it and pull that controller's trigger. Squeezing the grip button while pointing at a screen carries the screen, the touch buttons and the MR panel together.
+- MR panel to your left of the ultrasound screen, 4 tabs: Needle rod / Block / Probe / Patient, and a red EXIT MR button. Point either controller at it and pull that controller's trigger. Squeezing the grip button while pointing at a screen carries the screen, the touch buttons and the MR panel together.
 - The old touch buttons under the screen also work with the laser + trigger. Their "View" button changes the patient look in MR.
-- Buttons in MR: needle trigger = inject (not while pointing at a panel or during a calibration step); during a calibration step: needle trigger = start / stop / record, A = next, B = cancel. X = put the patient back on the block (falls back to "under the probe" if no block). Y = look: hidden → ghost → solid. Left stick as in VR.
+- Buttons in MR: needle trigger = inject (not while pointing at a panel or during a calibration step); during a calibration step: needle trigger = start / stop / record (probe trigger for the probe steps), A or X = next, B or Y = cancel. X = put the patient back on the block (falls back to "under the probe" if no block). Y = look: hidden → ghost → solid. Left stick as in VR.
 - Patient look (saved, default GHOST): HIDDEN = no anatomy (needle, probe, image stay); GHOST = skin 25% + deep structures + image in the body; SOLID = opaque skin ("hides your hands and rod", because it covers the passthrough).
 - Ultrasound screen: just beyond the far edge of the block (15 cm), 12 cm below eye height (never lower than 25 cm above the block top), facing you. Without a block it is placed as in VR.
 - A small green dot marks the calibrated rod tip; the block outline and the 3 stickers are drawn faintly.
@@ -70,9 +71,34 @@ Default placement per case (computed from the case data; block with its head end
 
 If your block's head end is on your RIGHT, the side facing you is the opposite one (e.g. anterior instead of posterior). "Turn patient 90°" twice turns the patient end to end.
 
+### S2 (done, Dec 2026): probe face calibration, real contact / lift-off, pressure
+Files: js/mr/config.js (all S2 constants; the ones marked TUNABLE can be changed after the headset test), probecalmath.js + pressmath.js (pure maths, tested), probecal.js (the wizard); mr.js has the new Probe tab. index.html: MR hooks in xrUpdate (probe pose), requestUS (opt.real), project(), uiTick (hint), drawMonitor (pressure bar); the engine's render() reads opt.real.
+
+Probe face calibration (Probe tab; needs the block calibration; saved per controller in 'sono-mr-v1' probes.left / probes.right, grip frame):
+- Step A: the matchbox rests flat on the cross (not pressed), long side on the line, marker dot towards the HEAD end (sticker 1 side). Probe trigger → wait 0.2 s → average 0.5 s of raw grip poses; rejected if the grip moved > 1 mm or turned > 1° from the average.
+- From the block frame and that pose, in the grip frame: face centre c (= the cross centre), beam b (= block down), long axis u (= towards the head end = the marker end).
+- Step B: the same turned 180° (marker towards the FOOT end); then u comes out reversed in the room, so the same u in the grip frame. B must agree with A within 30°, else "turn the probe 180°" and B again.
+- Result = the average of A and B (a placing error on the cross cancels). Shown: centre difference (mm) and beam-angle difference (degrees). GOOD ≤ 3 mm and 3°; OK up to 5; above 5 mm or 5° = "LARGE: redo A and B" (red). Saved with A (Save), trigger = start again, B = cancel.
+- Probe check: rest on the cross, marker to the head: centre error (mm) and angle error (beam vs block down, degrees); also the turn on the line. Good ≤ 3 mm and 3°.
+- Buttons during any calibration step: the recording hand's trigger records (its laser is off); A or X = next / save / done; B or Y = cancel, on either controller. X and Y do not place the patient / change the look during a step.
+- In MR the probe uses the calibrated c, b, u from the gripSpace pose, smoothed with its own PoseFilter (One Euro 1.5 Hz, beta 20, lever = |c|). The marker end is the LEFT side of the image (the engine's image runs left → right along −u). Not calibrated → the old handle pose. VR and phone unchanged.
+
+Real contact and lift-off (MR with block + probe calibration; js/mr/pressmath.js):
+- Height of the real face above the foam top (block plane through the stickers) along the image (the middle 40 mm of the 50 mm face). The lowest point across the 15 mm face width counts (tilting sideways keeps contact while one long edge touches).
+- A column has contact if the face there is ≤ 2 mm above the foam top. Heel-toe tilting loses the lifted side; columns without contact are black; whole face > 2 mm up = no image ("Bring the probe to the skin").
+- No contact either when the face centre is not over the block top (2 cm margin) or more than 30 mm below it.
+- Columns WITH real contact: the image starts at the virtual skin. Gaps from the flat block vs the curved shoulder count as gel up to 2 cm per column; more = that column is black. If the face is inside the virtual body (pressing, or a hollow of the shoulder), the image still starts at the skin.
+
+Pressure, tissue compression and veins (MR only):
+- press = mm the real face is below the foam top, averaged over the contact columns, 0–12 mm. Monitor: "Pressure N mm · light / firm" bar (light ≤ 4 mm).
+- Only the top Dc = 2.5 cm of tissue is squeezed: image depth t shows tissue depth s(t) = t·Dc/(Dc−p) for t < Dc−p, else t + p. Applied inside render() to the tissue samples, the needle in the image, the speckle and the bone label names; overlays (target ring) use the inverse (imageDepth). The engine has its own copy of these formulas; tests/pressengine.test.mjs checks they match js/mr/pressmath.js.
+- Veins flatten ALONG the beam into ellipses (up to 1.5 × wider when closed) and close at 4 mm when superficial (centre ≤ 1 cm deep), + 4 mm per cm deeper (2 cm: 8 mm, 3 cm: 12 mm). A closed vein shows as a thin bright line. For the needle a closed vein is still a round vein (puncture and "blood in the syringe" warnings stay).
+- Arteries are not squeezed: they move up with the tissue but stay round in the image and keep pulsing.
+- Coach hint (coach on) when a vein in view is more than 70 % closed: "Ease the pressure: you are hiding the veins." Danger hints (tip in a vessel etc.) come first.
+- Without opt.real (VR, phone, MR without a probe or block calibration) the engine gives byte-identical images to S1 (checked on 21 frames, all 7 cases).
+
 ### Still to build
-- S2: probe face calibration (matchbox on the cross along the line, trigger; repeat turned 180°; error in mm and degrees); probe: lift-off loses the image, pressing into the foam compresses veins, small gaps drawn as gel. Setting: I stand at the patient's back / side / front.
 - S3: needle in MR shown on the image only when in the beam; strictness setting for the in-beam check; vibration on bone / nerve / vessel; tracking-loss warning (js/mr/trackguard.js is already copied).
 - S4: headset test fixes.
 
-Known limits: flat block matches the curved shoulder only near the window; tracking error of a few mm; no bone stop feel (vibration instead, S3); holes in foam (shift / replace top layer). In MR, if the controllers are put down, the Quest may show hands as pointers; they are not tracked as hands in MR (S3 tracking guard).
+Known limits: flat block matches the curved shoulder only near the window; pressing uses one average pressure for the whole image (no extra squeeze under a heel-toe end); when pressing hard the needle in the image bends a little at 2.5 cm depth (it follows the squeezed tissue); tracking error of a few mm; no bone stop feel (vibration instead, S3); holes in foam (shift / replace top layer). In MR, if the controllers are put down, the Quest may show hands as pointers; they are not tracked as hands in MR (S3 tracking guard).

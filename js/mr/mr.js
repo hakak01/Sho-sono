@@ -1,4 +1,5 @@
-// Mixed reality (MR) mode, session S1: MR base, needle rod calibration, block calibration, patient placement on the block.
+// Mixed reality (MR) mode. S1: MR base, needle rod calibration, block calibration, patient placement on the block.
+// S2: probe face (matchbox) calibration, real contact / lift-off and pressure (js/mr/probecal.js, probecalmath.js, pressmath.js, config.js).
 // index.html calls createMR(ctx) once and then only small hooks (see "MR hook" comments there).
 // Room = MR 'local-floor' (metres). Patient engine frame = cm, x = lateral, y = superior, z = anterior (right shoulder);
 // ctx.MX turns an engine vector into the right-handed scene axes the patient group uses (patient scale = (-0.01, 0.01, 0.01)).
@@ -10,6 +11,10 @@ import { RodCal, COLORS } from './rodcal.js';
 import { BlockCal } from './blockcal.js';
 import { placeOnBlock, monitorSpot } from './blockmath.js';
 import { CanvasPanel, layoutRows } from './mrpanel.js';
+import { ProbeCal } from './probecal.js';
+import { faceInRoom } from './probecalmath.js';
+import { realContact, engineOpt } from './pressmath.js';
+import { PRESS } from './config.js';
 
 const FILTER = { minCutoffHz: 1.5, beta: 20 };   // One Euro settings of the knee app
 const LOOKS = ['hidden', 'ghost', 'solid'];
@@ -25,13 +30,16 @@ export function createMR(ctx) {
   load();
   const ui = { tab: 'rod' };
   let session = null, lastVp = null, needle = null, lastPlace = null, grab = null;
+  let probe = null, real = null;   // calibrated probe face (smoothed) and its real contact with the block top
   const filter = new PoseFilter();
+  const probeFilter = new PoseFilter();   // the probe's own One Euro filter (separate from the needle's)
   const tmpP = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), tmpS = new THREE.Vector3();
   const M = new THREE.Matrix4(), Minv = new THREE.Matrix4(), Mp = new THREE.Matrix4();
 
   const rod = () => mrs.rods[needleHand()];
   const rodOK = () => rod().hasTip;
   const lenCm = () => NEEDLE_CM[mrs.needleMM] || 8.9;
+  const probeCalOf = () => mrs.probes[mrs.probeHand];
   const srcs = { left: null, right: null };
   const pulse = (hand, intensity, ms) => {
     const s = srcs[hand], gp = s && s.gamepad;
@@ -42,7 +50,9 @@ export function createMR(ctx) {
     saved: () => { save(); filter.reset(); refresh2D(); } });
   const blockCal = new BlockCal({ saved: () => mrs.block, rodOK, hand: () => needleHand().toUpperCase(), haptic: (i, ms) => pulse(needleHand(), i, ms),
     changed: (what, withMonitor) => { if (what === 'saved') { save(); refresh2D(); } else if (what === 'moved') { placeNow(!!withMonitor); drawOutline(); } } });
-  const wizard = () => (rodCal.active() ? rodCal : blockCal.active() ? blockCal : null);
+  const probeCal = new ProbeCal({ cal: probeCalOf, frame: () => blockCal.frame, hand: () => mrs.probeHand.toUpperCase(),
+    haptic: (i, ms) => pulse(mrs.probeHand, i, ms), saved: () => { save(); probeFilter.reset(); refresh2D(); } });
+  const wizard = () => (rodCal.active() ? rodCal : blockCal.active() ? blockCal : probeCal.active() ? probeCal : null);
 
   // ---------- things drawn in the room ----------
   const panel = new CanvasPanel(1024, 800, 0.56, ctx.fonts);
@@ -147,12 +157,27 @@ export function createMR(ctx) {
     return out;
   }
 
+  // ---------- probe face ----------
+  function probeLines() {
+    const pc = probeCalOf(), PH = mrs.probeHand.toUpperCase();
+    const out = [{ text: `Probe = the matchbox on the ${PH} controller. The marker dot = the LEFT side of the screen.`, bold: true, color: COLORS.text }];
+    if (pc.has) {
+      const col = { good: COLORS.good, ok: COLORS.ok, warn: COLORS.bad }[pc.grade] || COLORS.ok;
+      out.push({ text: `Calibrated ${pc.date} · A/B difference ${pc.dCentreMM.toFixed(1)} mm, ${pc.dBeamDeg.toFixed(1)}° (${(pc.grade || '').toUpperCase()})`, color: col });
+    } else out.push({ text: 'Not calibrated: the probe is the controller handle, as before (no real contact or pressure).', color: COLORS.ok });
+    if (!blockCal.frame) out.push({ text: 'Calibrate the block first (Block tab): the probe is calibrated on the cross in the middle of the block top.', color: COLORS.ok });
+    else if (pc.has && real) out.push(real.any ? { text: `On the foam: pressure ${real.pressMM.toFixed(0)} mm${real.f0 > 0.02 || real.f1 < 0.98 ? ' · one end lifted' : ''}.`, color: COLORS.good }
+      : { text: real.over ? `Lifted: the face is ${Math.max(0, Math.min(real.hL, real.hR)).toFixed(0)} mm above the foam (contact ≤ ${PRESS.contactMM} mm).` : 'The probe is not over the block top.', color: '#9fb4ba' });
+    if (probeCal.msg) out.push({ text: probeCal.msg, color: probeCal.msgColor });
+    return out;
+  }
+
   // ---------- the in-headset panel ----------
   function view() {
     const W = 1024, H = 800, w = wizard();
     const buttons = [{ id: 'exit', label: 'EXIT MR', x: 800, y: 12, w: 204, h: 64, tone: 'danger' }];
-    [['rod', 'Needle rod'], ['block', 'Block'], ['patient', 'Patient']].forEach(([id, l], i) =>
-      buttons.push({ id: 'tab-' + id, label: l, x: 24 + i * 232, y: 96, w: 220, h: 62, on: ui.tab === id && !w, off: !!w }));
+    [['rod', 'Needle rod'], ['block', 'Block'], ['probe', 'Probe'], ['patient', 'Patient']].forEach(([id, l], i) =>
+      buttons.push({ id: 'tab-' + id, label: l, x: 24 + i * 244, y: 96, w: 232, h: 62, on: ui.tab === id && !w, off: !!w }));
     let title = 'MR setup', lines = [], rows = [];
     if (w) {
       const v = w.view();
@@ -173,6 +198,9 @@ export function createMR(ctx) {
       } else lines.push({ text: 'Not calibrated yet: the patient floats in front of you. Calibrate the needle rod first, then touch the 3 stickers.', color: COLORS.ok });
       if (blockCal.msg) lines.push({ text: blockCal.msg, color: blockCal.msgColor });
       rows = [[{ id: 'calblock', label: 'Calibrate block' }, { id: 'checkblock', label: 'Check: touch\nsticker 1', off: !blockCal.frame }, { id: 'place', label: 'Place patient\non block', off: !blockCal.frame }]];
+    } else if (ui.tab === 'probe') {
+      lines = probeLines();
+      rows = [[{ id: 'calprobe', label: 'Calibrate probe\n(steps A and B)', off: !blockCal.frame }, { id: 'probecheck', label: 'Probe check', off: !blockCal.frame || !probeCalOf().has }]];
     } else {
       const c = ctx.C(), turns = mrs.patient.turns[c.id] || 0, s = mrs.patient.shiftCm;
       lines = [{ text: c.full || c.name, bold: true, color: COLORS.text }];
@@ -203,6 +231,8 @@ export function createMR(ctx) {
     else if (/^n\d+$/.test(id)) { mrs.needleMM = +id.slice(1); save(); refresh2D(); }
     else if (id === 'calblock') blockCal.calibrate();
     else if (id === 'checkblock') blockCal.check();
+    else if (id === 'calprobe') probeCal.calibrate();
+    else if (id === 'probecheck') probeCal.check();
     else if (id === 'place') placeNow(false);
     else if (id.startsWith('look-')) setLook(id.slice(5));
     else if (id === 'turn') { mrs.patient.turns[c.id] = ((mrs.patient.turns[c.id] || 0) + 1) % 4; save(); placeNow(false); }
@@ -212,7 +242,7 @@ export function createMR(ctx) {
       else if (k === 'head' || k === 'foot') sh.head += k === 'head' ? SHIFT_CM : -SHIFT_CM;
       else sh.far += k === 'far' ? SHIFT_CM : -SHIFT_CM;
       save(); placeNow(false);
-    } else if (id === 'probehand') { mrs.probeHand = mrs.probeHand === 'left' ? 'right' : 'left'; save(); filter.reset(); refresh2D(); }
+    } else if (id === 'probehand') { mrs.probeHand = mrs.probeHand === 'left' ? 'right' : 'left'; save(); filter.reset(); probeFilter.reset(); refresh2D(); }
   }
 
   function pressHit(hit) {
@@ -250,8 +280,26 @@ export function createMR(ctx) {
     rodCal.update(now, raw);
     blockCal.update(now, rawTip);
 
+    // probe: the calibrated matchbox face from the RAW grip pose (calibration) and the SMOOTHED one (image, contact, pressure)
+    probe = null; real = null;
+    let rawP = null;
+    const ps = srcs[mrs.probeHand], ppose = ps && ps.gripSpace ? frame.getPose(ps.gripSpace, ref) : null;
+    if (ppose) {
+      const p = ppose.transform.position, o = ppose.transform.orientation, pc = probeCalOf();
+      rawP = { R: quatToR(o.x, o.y, o.z, o.w), t: [p.x, p.y, p.z] };
+      if (pc.has) {
+        probeFilter.update(tmpP.set(p.x, p.y, p.z), tmpQ.set(o.x, o.y, o.z, o.w), dt, FILTER.minCutoffHz, FILTER.beta, Math.hypot(...pc.c));
+        const fq = probeFilter.quaternion, fp = probeFilter.position;
+        const f = faceInRoom(quatToR(fq.x, fq.y, fq.z, fq.w), [fp.x, fp.y, fp.z], pc);
+        const uImg = f.u.map(x => -x);   // the marker end is the LEFT side of the image; the image runs left -> right along -u
+        probe = { faceW: new THREE.Vector3(...f.c), bW: new THREE.Vector3(...f.b), uW: new THREE.Vector3(...uImg) };
+        if (blockCal.frame) real = realContact(blockCal.frame, { c: f.c, uImg, e: f.e });
+      }
+    } else probeFilter.reset();
+    probeCal.update(now, rawP);
+
     // lasers, buttons, grabbing the screens
-    const w = wizard(), out = { trigger: !!w, ab: !!w };
+    const w = wizard(), wh = w ? (w.usesProbe ? mrs.probeHand : nh) : null, out = { trigger: !!w, ab: !!w };   // wh = the hand whose trigger records
     const targets = [panel.mesh, ctx.touchPanel.mesh, ctx.monitor];
     let hover = '';
     for (const hand of ['left', 'right']) {
@@ -264,7 +312,7 @@ export function createMR(ctx) {
       const rp = frame.getPose(s.targetRaySpace, ref);
       if (rp) {
         M.fromArray(rp.transform.matrix);
-        if (!(hand === nh && w)) {   // the needle hand's laser is off while a calibration step uses its trigger
+        if (hand !== wh) {   // the recording hand's laser is off while a calibration step uses its trigger
           const o = new THREE.Vector3().setFromMatrixPosition(M), d = new THREE.Vector3(0, 0, -1).transformDirection(M);
           raycaster.set(o, d);
           const h = raycaster.intersectObjects(targets.filter(t => t.visible), false)[0];
@@ -283,27 +331,47 @@ export function createMR(ctx) {
           else for (const [obj, rel] of grab.rel) new THREE.Matrix4().multiplyMatrices(M, rel).decompose(obj.position, obj.quaternion, tmpS);
         }
       }
-      if (hand === nh) {
-        if (w) { if (eT) w.trigger(now); if (eA) w.next(); if (eB) w.cancel(); }
-        else if (L.hit) { out.trigger = true; if (eT) pressHit(L.hit); }
-      } else if (L.hit && eT) pressHit(L.hit);
+      if (w) {   // during a calibration step: A (or X) = next, B (or Y) = cancel on either controller
+        if (hand === wh) { if (eT) w.trigger(now); } else if (L.hit && eT) pressHit(L.hit);
+        if (eA) w.next(); if (eB) w.cancel();
+      } else if (hand === nh) { if (L.hit) { out.trigger = true; if (eT) pressHit(L.hit); } }
+      else if (L.hit && eT) pressHit(L.hit);
     }
     panel.hover = hover;
     panel.draw(view());
     return out;
   }
 
+  // ---------- the pressure bar on the monitor ----------
+  function drawPress(c, x, y, w) {
+    if (!session || !probe || !blockCal.frame) return y;
+    const F = ctx.fonts, h = 14;
+    c.textAlign = 'left'; c.textBaseline = 'alphabetic';
+    c.font = `20px ${F.mono}`; c.fillStyle = '#e6eef2';
+    if (!real || !real.any) { c.fillText('Pressure: — (probe lifted)', x, y); return y + 34; }
+    const p = real.pressMM, firm = p > PRESS.lightMM;
+    c.fillText(`Pressure ${p.toFixed(0)} mm · ${firm ? 'firm' : 'light'}`, x, y); y += 12;
+    c.fillStyle = '#18272c'; c.fillRect(x, y, w, h);
+    const lw = w * PRESS.lightMM / PRESS.maxMM;
+    c.fillStyle = '#3fe07a'; c.fillRect(x, y, Math.min(w * p / PRESS.maxMM, lw), h);
+    if (p > PRESS.lightMM) { c.fillStyle = '#ffc04d'; c.fillRect(x + lw, y, w * (Math.min(p, PRESS.maxMM) - PRESS.lightMM) / PRESS.maxMM, h); }
+    c.fillStyle = 'rgba(230,238,242,0.6)'; c.fillRect(x + lw - 1, y - 3, 2, h + 6);
+    c.font = `15px ${F.mono}`; c.fillStyle = '#9fb4ba';
+    c.fillText('light', x, y + h + 17); c.textAlign = 'right'; c.fillText('firm', x + w, y + h + 17); c.textAlign = 'left';
+    return y + h + 40;
+  }
+
   // ---------- session ----------
   function sessionStart(s) {
-    session = s; lastVp = null; lastPlace = null; grab = null; needle = null; filter.reset();
+    session = s; lastVp = null; lastPlace = null; grab = null; needle = null; probe = null; real = null; filter.reset(); probeFilter.reset();
     blockCal.sessionStart(s);
     panel.mesh.visible = true;
     ctx.setView(mrs.look === 'solid' ? 'patient' : 'image');
     drawOutline();
   }
   function sessionEnd() {
-    session = null; grab = null; needle = null;
-    blockCal.sessionEnd(); rodCal.go('idle');
+    session = null; grab = null; needle = null; probe = null; real = null;
+    blockCal.sessionEnd(); rodCal.go('idle'); probeCal.cancel(); probeCal.msg = '';
     panel.mesh.visible = false; tipMarker.visible = false; outline.visible = false; ctx.look.skin.visible = true;
     for (const h of ['left', 'right']) lasers[h].line.visible = false;
     refresh2D();
@@ -338,7 +406,9 @@ export function createMR(ctx) {
     const rodTxt = r.hasTip ? `Needle rod (${NH} controller): tip ${r.tipRmsMM.toFixed(2)} mm RMS${r.hasAxis ? `, direction ${r.axisErrDeg.toFixed(2)}°` : ', no direction'} · ${r.source}${r.date ? ', ' + r.date : ''}.`
       : `Needle rod (${NH} controller): not calibrated.`;
     const b = mrs.block, blockTxt = b.has ? `Block: saved ${b.date}${b.anchorId ? ' with a Quest anchor' : ''}.` : 'Block: not calibrated.';
-    status2D.textContent = `${rodTxt} ${blockTxt}${rodCal.msg && !session ? ' ' + rodCal.msg : ''}`;
+    const pc = probeCalOf(), probeTxt = pc.has ? `Probe face (${mrs.probeHand.toUpperCase()} controller): A/B ${pc.dCentreMM.toFixed(1)} mm, ${pc.dBeamDeg.toFixed(1)}° · ${pc.date}.`
+      : `Probe face (${mrs.probeHand.toUpperCase()} controller): not calibrated.`;
+    status2D.textContent = `${rodTxt} ${blockTxt} ${probeTxt}${rodCal.msg && !session ? ' ' + rodCal.msg : ''}`;
   }
   build2D();
 
@@ -347,6 +417,14 @@ export function createMR(ctx) {
     sessionStart, sessionEnd, update, applyLook, nextLook, layoutPanels,
     probeHand: () => mrs.probeHand,
     needleW: () => needle,
+    /** The calibrated probe face in the room (smoothed): { faceW, bW, uW } with uW = image left -> right. null = not calibrated (old handle pose). */
+    probeW: () => probe,
+    /** opt.real for the engine's render(): real contact and pressure. null = no block or no probe calibration (virtual skin only, as before). */
+    realOpt: () => (session && probe && real ? engineOpt(real) : null),
+    /** The pressure bar on the monitor (MR with a calibrated probe). Draws at (x, y), returns the y below it. */
+    drawPress,
+    /** Coach hint text when a vein in view is pressed more than 70 % closed (info = the frame info from render), else ''. */
+    veinHint: info => (session && probe && info && info.contact && info.veinMax > PRESS.hintClosed ? 'Ease the pressure: you are hiding the veins.' : ''),
     /** Put the patient on the block (and the monitor beyond it). false = no block calibrated. */
     placeOnBlock: withMonitor => placeNow(withMonitor),
     importKnee,
