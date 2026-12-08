@@ -1049,12 +1049,23 @@ const SIM = (() => {
     let nOnCols = 0;
     const gain = opt.gain === undefined ? 1 : opt.gain;
     let nOn = false, nax = 0, nay = 0, naz = 0, ndx = 0, ndy = 0, ndz = 0, nlen = 0, nSpec = 0;
+    // S3 beam thickness: only the part of the shaft inside the slice |e| <= nBT shows (opt.beamCm; js/mr/needlemath.js sliceOf).
+    // For each pixel: the nearest point of that part, measured in the image plane (the shaft projected into the plane).
+    let nBT = 0.25, nH0 = 0, nH1 = 0, nE0 = 0, nDe = 0, nPx = 0, nPy = 0, nPz = 0, nPP = 1, nQx = 0, nQy = 0, nQz = 0;
     if (needle) {
       const [tx, ty, tz] = needle.tip, [dx, dy, dz] = needle.dir;
       nlen = needle.len; nax = tx - dx * nlen; nay = ty - dy * nlen; naz = tz - dz * nlen; ndx = dx; ndy = dy; ndz = dz;
       const [ex, ey, ez] = probe.e;
       const eA = (nax - px) * ex + (nay - py) * ey + (naz - pz) * ez, eB = (tx - px) * ex + (ty - py) * ey + (tz - pz) * ez;
-      nOn = !(eA > 0.25 && eB > 0.25) && !(eA < -0.25 && eB < -0.25);
+      nBT = opt.beamCm > 0 ? opt.beamCm : 0.25;
+      const sl = sliceOf(eA, eB, nlen, nBT);
+      nOn = !!sl;
+      if (sl) {
+        const de = dx * ex + dy * ey + dz * ez;
+        nH0 = sl.h0; nH1 = sl.h1; nE0 = eA; nDe = nlen > 0 ? (eB - eA) / nlen : 0;
+        nPx = dx - de * ex; nPy = dy - de * ey; nPz = dz - de * ez; nPP = nPx * nPx + nPy * nPy + nPz * nPz;   // shaft direction in the image plane
+        nQx = nax - eA * ex; nQy = nay - eA * ey; nQz = naz - eA * ez;                                     // hub end moved into the plane
+      }
       const cb = Math.abs(dx * bx + dy * by + dz * bz);
       nSpec = 0.45 + 0.55 * Math.pow(1 - cb, 1.5);
     }
@@ -1121,12 +1132,12 @@ const SIM = (() => {
         const a = Math.exp(-loss + TGC * tl);
         d *= a; s *= a;
         if (nOn) {
-          const qx = x - nax, qy = y - nay, qz = z - naz;
-          let h = qx * ndx + qy * ndy + qz * ndz; h = h < 0 ? 0 : h > nlen ? nlen : h;
-          const ex2 = qx - ndx * h, ey2 = qy - ndy * h, ez2 = qz - ndz * h;
+          const qx = x - nQx, qy = y - nQy, qz = z - nQz;
+          let h = nPP > 1e-6 ? (qx * nPx + qy * nPy + qz * nPz) / nPP : (nH0 + nH1) / 2; h = h < nH0 ? nH0 : h > nH1 ? nH1 : h;
+          const ex2 = qx - nPx * h, ey2 = qy - nPy * h, ez2 = qz - nPz * h;
           const dn = Math.sqrt(ex2 * ex2 + ey2 * ey2 + ez2 * ez2);
           if (dn < 0.085) {
-            const w = dn < 0.03 ? 1 : 1 - (dn - 0.03) / 0.055;
+            const w = (dn < 0.03 ? 1 : 1 - (dn - 0.03) / 0.055) * sliceFade(Math.abs(nE0 + nDe * h), nBT);
             s = Math.max(s, 1.3 * nSpec * w); d *= 1 - w;
             if (needleHit < 0 && w > 0.6) needleHit = tl;
           } else if (needleHit >= 0) {
@@ -1250,10 +1261,27 @@ const SIM = (() => {
     const tip = V.add(E, V.mul(d, n.adv));
     return { tip, dir: d, len: 8.9, entry: E };
   }
-  function tipInPlane(pr, nd, depth) {
+  // half = half the beam thickness (cm); the tip is visible when it is inside the slice (S3: the beam thickness setting)
+  function tipInPlane(pr, nd, depth, half = 0.09) {
     const q = V.sub(nd.tip, pr.p);
     const x = V.dot(q, pr.u), z = V.dot(q, pr.b), e = V.dot(q, pr.e);
-    return { x, z, e, visible: Math.abs(e) < 0.09 && Math.abs(x) < FOOT / 2 && z > 0 && z < depth };
+    return { x, z, e, visible: Math.abs(e) <= half && Math.abs(x) < FOOT / 2 && z > 0 && z < depth };
+  }
+  // S3: same formulas as js/mr/needlemath.js sliceOf / sliceFade (tests/sliceengine.test.mjs checks they agree).
+  // The part of a straight shaft inside the slice |e| <= half: null or { h0, h1 } (cm from the hub). eA, eB = hub and tip distances from the plane.
+  function sliceOf(eA, eB, len, half) {
+    if (!(len > 0)) return Math.abs(eB) <= half ? { h0: 0, h1: 0 } : null;
+    const de = (eB - eA) / len;
+    if (Math.abs(de) < 1e-9) return Math.abs(eA) <= half ? { h0: 0, h1: len } : null;
+    let a = (-half - eA) / de, b = (half - eA) / de;
+    if (a > b) { const t = a; a = b; b = t; }
+    const h0 = a > 0 ? a : 0, h1 = b < len ? b : len;
+    return h0 <= h1 ? { h0, h1 } : null;
+  }
+  // brightness of the shaft at distance ea from the plane: full in the middle 60 % of the slice, 0.4 at its edge
+  function sliceFade(ea, half) {
+    const k = 0.6 * half;
+    return ea <= k ? 1 : ea >= half ? 0.4 : 1 - 0.6 * (ea - k) / (half - k);
   }
   // point on a ray where the classification first equals code (searching from t0 to t1)
   function findCode(o, d, code, t0, t1, step = 0.01) {
@@ -1518,7 +1546,7 @@ const SIM = (() => {
 
   return {
     init, frameLabels, get READY() { return READY; }, V, T, S, NAMES, FOOT, CASES, probeFromParams, needleFromParams, tipInPlane, render, classify, tissueName, resetState,
-    tissueDepth, imageDepth,
+    tissueDepth, imageDepth, sliceOf, sliceFade,
     skinEntry, skinNormal, insideBody, insideBone, boneAlong, skinAlong, meshOf, chainDist, chainByName,
     get PARTS() { return PARTS; }, get CH() { return CH; }, get LM() { return LM; }, get META() { return META; },
     setDir: (d) => { DEF_DIR = d; },
@@ -1533,6 +1561,8 @@ if (typeof self !== 'undefined') self.SIM = SIM;
 <script type="module">
 import * as THREE from 'three';
 import { createMR } from './js/mr/mr.js';   // MR mode (js/mr/): needle rod + block calibration, patient on the block
+import { BEAM, HAPTIC, BONE } from './js/mr/config.js';                 // S3: beam thickness, needle vibrations, bone stop (all modes)
+import { boneStop, planeInfo, planeText } from './js/mr/needlemath.js';
 
 const SIM = window.SIM;
 const $ = (s) => document.querySelector(s);
@@ -1696,6 +1726,16 @@ const VIEWS = {
 };
 const VIEW_ORDER = ['patient', 'inside', 'image'];
 const viewStore = { get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } } };
+// S3 beam thickness (all modes, saved): only the part of the needle inside the slice shows; the tip counts as seen inside it
+app.beam = BEAM.levels[viewStore.get(BEAM.key)] ? viewStore.get(BEAM.key) : BEAM.def;
+const beamHalf = () => BEAM.levels[app.beam] || BEAM.levels[BEAM.def];
+const beamSegs = [];
+function setBeam(k) {
+  if (!BEAM.levels[k]) return;
+  app.beam = k; viewStore.set(BEAM.key, k); app.dirty = true;
+  for (const s of beamSegs) for (const b of s.querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.dataset.v === k));
+  if (xr.active) drawMonitor();
+}
 app.view = 'image';
 function currentView() { for (const k of VIEW_ORDER) { const v = VIEWS[k]; if (app.seeThrough === v.seeThrough && app.inSitu === v.inSitu && app.muscles === v.muscles && app.nerves === v.nerves) return k; } return null; }
 function setView(k, remember) {
@@ -1769,7 +1809,7 @@ function requestUS() {
   const W = xr.active ? 176 : 240;
   const H = Math.max(40, Math.min(xr.active ? 220 : 290, Math.round(W * app.depth / FOOT)));
   const real = xr.active && xr.mode === 'immersive-ar' ? mr.realOpt() : null;   // MR hook: real contact, lift-off and pressure (null = virtual skin only)
-  const msg = { type: 'render', w: W, h: H, probe: app.probe, needle: needleForRender(), opt: { depth: app.depth, gain: app.gain, doppler: app.doppler, time: performance.now() / 1000, real }, state: stateSnapshot(), minPix: Math.round(W * H * 0.006) };
+  const msg = { type: 'render', w: W, h: H, probe: app.probe, needle: needleForRender(), opt: { depth: app.depth, gain: app.gain, doppler: app.doppler, time: performance.now() / 1000, real, beamCm: beamHalf() }, state: stateSnapshot(), minPix: Math.round(W * H * 0.006) };
   if (worker) worker.postMessage(msg);
   else setTimeout(() => {   // fallback: render on the main thread
     const img = { w: W, h: H, data: new Uint8ClampedArray(W * H * 4), code: new Uint8Array(W * H), shifts: new Float32Array(W), sid: new Int16Array(W * H) };
@@ -1817,11 +1857,29 @@ function chooseLabels() {
   }
   return out;
 }
+// S3 coach plane bar under the image: the tip's distance from the beam plane and the needle-to-plane angle.
+// Coach on; in MR also the MR panel's "Plane bar" (off by default).
+const BAR_H = 26;
+function planeBarOn() { return !!(app.coach && app.needle && app.probe && (!(xr.active && xr.mode === 'immersive-ar') || mr.planeBar())); }
+function drawPlaneBar(ctx, x, y, w, h, s) {
+  const pi = planeInfo(app.needle.tip, app.needle.dir, app.probe, beamHalf());
+  const R = BEAM.barMM, gw = Math.min(110 * s, w * 0.3), mid = x + gw / 2, px = mm => mid + Math.max(-R, Math.min(R, mm)) / R * (gw / 2);
+  const half = beamHalf() * 10;
+  ctx.fillStyle = '#18272c'; ctx.fillRect(x, y, gw, h);
+  ctx.fillStyle = 'rgba(115,213,155,0.30)'; ctx.fillRect(px(-half), y, px(half) - px(-half), h);
+  ctx.fillStyle = 'rgba(220,230,228,0.6)'; ctx.fillRect(mid - 0.5 * s, y, 1 * s, h);
+  ctx.fillStyle = pi.inSlice ? COL.ok : COL.amber;
+  ctx.beginPath(); ctx.arc(px(pi.signedMM), y + h / 2, Math.min(h / 2 - 1 * s, 5 * s), 0, Math.PI * 2); ctx.fill();
+  const text = planeText(pi);
+  let fs = 11 * s; ctx.font = `${fs}px ${MONO}`;
+  while (fs > 6 * s && ctx.measureText(text).width > w - gw - 10 * s) { fs -= 0.5 * s; ctx.font = `${fs}px ${MONO}`; }
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ctx.fillText(text, x + gw + 8 * s, y + h / 2);
+}
 function drawScreen(ctx, X, Y, Wd, Hd, s) {
   ctx.save();
   ctx.fillStyle = COL.screen; ctx.fillRect(X, Y, Wd, Hd);
-  const head = 30 * s, right = 42 * s, pad = 10 * s;
-  const availW = Wd - right - pad * 2, availH = Hd - head - pad * 2;
+  const head = 30 * s, right = 42 * s, pad = 10 * s, bar = planeBarOn() ? BAR_H * s : 0;
+  const availW = Wd - right - pad * 2, availH = Hd - head - pad * 2 - bar;
   const depth = frameDepth;
   let pxcm = availW / FOOT; if (depth * pxcm > availH) pxcm = availH / depth;
   const iw = FOOT * pxcm, ih = depth * pxcm;
@@ -1891,6 +1949,7 @@ function drawScreen(ctx, X, Y, Wd, Hd, s) {
       ctx.fillText('● INJECTING', ix + 8 * s, iy + ih - 12 * s);
     }
   }
+  if (bar) drawPlaneBar(ctx, ix, iy + ih + 6 * s, iw, bar - 8 * s, s);
   ctx.restore();
   return { ix, iy, iw, ih, pxcm };
 }
@@ -1899,7 +1958,7 @@ function layoutMain() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
   const head = 30, right = 42, pad = 10;
   const pxcm = (w - right - pad * 2) / FOOT;
-  let h = head + pad * 2 + app.depth * pxcm;
+  let h = head + pad * 2 + app.depth * pxcm + (planeBarOn() ? BAR_H : 0);
   h = Math.min(h, Math.max(260, window.innerHeight * 0.78));
   const W = Math.round(w * dpr), H = Math.round(h * dpr);
   if (usCanvas.width !== W || usCanvas.height !== H) { usCanvas.width = W; usCanvas.height = H; usCanvas.style.height = h + 'px'; }
@@ -1913,7 +1972,11 @@ const monCtx = monCanvas.getContext('2d');
 function drawMonitor() {
   const ctx = monCtx;
   ctx.fillStyle = '#071012'; ctx.fillRect(0, 0, 1024, 640);
-  drawScreen(ctx, 0, 0, 640, 640, 1.6);
+  const scr = drawScreen(ctx, 0, 0, 640, 640, 1.6);
+  if (xr.mode === 'immersive-ar') {   // MR hook: tracking lost / "Rod is X mm past bone" / through the pleura, over the image
+    const nd = app.needle;
+    mr.drawAlerts(ctx, scr, { pastMM: nd && nd.onBone ? nd.pastMM : 0, lung: !!(nd && nd.inside && !nd.onBone && classifyP(nd.tip) === T.LUNG) });
+  }
   const x = 664; let y = 40;
   ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
   ctx.fillStyle = COL.amber; ctx.font = `600 34px ${DISP}`; ctx.fillText(C().name, x, y + 10); y += 40;
@@ -1929,8 +1992,13 @@ function drawMonitor() {
   if (hintText) { ctx.fillStyle = hintCls === 'bad' ? COL.bad : hintCls === 'ok' ? COL.ok : COL.fg; y = wrapText(ctx, hintText, x, y, 330, 26) + 18; }
   if (att.done && lastResult) {
     ctx.fillStyle = lastResult.success ? COL.ok : COL.bad; ctx.font = `600 28px ${DISP}`; ctx.fillText(lastResult.success ? 'On target' : 'Not yet on target', x, y); y += 34;
+    if (lastResult.mr) { ctx.font = `18px ${MONO}`; ctx.fillStyle = COL.cyan; y = wrapText(ctx, lastResult.mr, x, y, 330, 23) + 4; }   // MR hook: MR numbers
     ctx.font = `19px ${MONO}`; ctx.fillStyle = COL.fg;
-    for (const l of lastResult.lines.slice(0, 5)) { y = wrapText(ctx, '· ' + l, x, y, 330, 24) + 4; }
+    const keyTop = 640 - 24 - 4 * 24 - 20;   // S3: stop before the button help at the bottom (the MR line takes room)
+    for (const l of lastResult.lines.slice(0, 5)) {
+      if (y + Math.ceil(ctx.measureText('· ' + l).width / 315) * 24 - 18 > keyTop) break;
+      y = wrapText(ctx, '· ' + l, x, y, 330, 24) + 4;
+    }
   }
   ctx.font = `17px ${MONO}`; ctx.fillStyle = COL.muted;
   const keys = xr.handsActive ? ['Probe hand: flat, palm to the skin', 'Needle hand: point the fingers', 'Pinch thumb + index: inject', 'Touch the buttons below: view,', 'finish, new attempt, case, depth'] : ['R trigger: inject', 'A: finish   B: new attempt', 'X: move shoulder to probe', 'Y: patient / see inside / image', 'L stick: depth, gain · press: next'];
@@ -1951,13 +2019,16 @@ function finishNeedle(nd) {
   let entry = null, boneAt = null;
   if (SIM.insideBody(hub)) entry = hub;
   else { const t = SIM.skinAlong(hub, nd.dir, nd.len); if (t !== null) entry = V.add(hub, V.mul(nd.dir, t)); }
+  // S3: nd.wasOnBone (XR only): the tip stays on the bone until the rod is BONE.releaseMM short of it (no flicker);
+  // nd.pastMM = how far the real rod tip is past the bone surface ("Rod is X mm past bone" in MR)
   if (entry) {
     const t0 = V.len(V.sub(entry, hub));
-    const tb = SIM.boneAlong(entry, nd.dir, nd.len - t0);
+    const tb = SIM.boneAlong(entry, nd.dir, nd.len - t0 + (nd.wasOnBone ? BONE.releaseMM / 10 : 0));
     if (tb !== null) boneAt = t0 + tb;
   }
-  nd.onBone = false;
-  if (boneAt !== null) { const tStop = Math.max(0.05, boneAt - 0.04); nd.tip = V.add(hub, V.mul(nd.dir, tStop)); nd.len = tStop; nd.onBone = true; }
+  const bs = boneStop(nd.len, boneAt, !!nd.wasOnBone);
+  nd.onBone = bs.onBone; nd.pastMM = bs.pastMM;
+  if (bs.onBone) { nd.tip = V.add(hub, V.mul(nd.dir, bs.len)); nd.len = bs.len; }
   nd.entry = nd.entry && entry ? nd.entry : entry;
   nd.inside = !!entry && V.dot(V.sub(nd.tip, entry), nd.dir) > 0.03;
   return nd;
@@ -1973,7 +2044,7 @@ let hintText = '', hintCls = '';
 function setHint(t, cls = '') { hintText = t; hintCls = cls; const h = $('#hint'); h.textContent = t; h.className = 'hint' + (cls ? ' ' + cls : ''); }
 function tipVisible() {
   if (!app.needle || !app.probe) return false;
-  const tp = SIM.tipInPlane(app.probe, app.needle, app.depth);
+  const tp = SIM.tipInPlane(app.probe, app.needle, app.depth, beamHalf());
   return tp.visible && frameInfo.contact;
 }
 const DANGER = [T.ART, T.ARTW, T.VEIN, T.NERVE, T.ROOT, T.LUNG, T.CSF];
@@ -1996,6 +2067,21 @@ function haptic(role, intensity, ms) {
     else if (gp.vibrationActuator) gp.vibrationActuator.playEffect('dual-rumble', { duration: ms, strongMagnitude: intensity, weakMagnitude: intensity });
   } catch (e) { /* no haptics */ }
 }
+// S3: named needle vibrations (js/mr/config.js HAPTIC), all on haptic('needle'): one system. The probe never buzzes here.
+const buzzAt = {};
+function buzz(name) {
+  const h = HAPTIC[name]; if (!h) return;
+  const t = performance.now() / 1000;
+  if (h.gapS && t - (buzzAt[name] || -1e9) < h.gapS) return;
+  buzzAt[name] = t;
+  haptic('needle', h.i, h.ms);
+  for (let k = 1; k < (h.n || 1); k++) setTimeout(() => haptic('needle', h.i, h.ms), k * (h.ms + (h.gapMs || 60)));
+}
+// S3: a warning that stays on for a moment (paraesthesia, pleura) before the usual hints come back
+let warnUntil = 0;
+function warn(text) { setHint(text, 'bad'); warnUntil = performance.now() + 2500; }
+const POP_CODES = [T.TEND, T.LHBT, T.LIG, T.CAPS, T.ACCAP, T.SHTH, T.LAB];   // a short "pop" when the tip enters these ...
+const MUSCLE_CODES = [T.DELT, T.MUSC];                                        // ... or a muscle from fat or from another muscle (fascia)
 const VA_C = SIM.chainByName('vertebral artery');
 const FORAMINA = ['C5 nerve root', 'C6 nerve root', 'C7 nerve root'].map(n => { const c = SIM.chainByName(n); return c ? c.pts[0] : null; }).filter(Boolean);
 function trackNeedle() {
@@ -2004,7 +2090,7 @@ function trackNeedle() {
   if (nd.inside && !att.inside) {
     att.punctures++; if (!att.started) { att.started = true; att.t0 = performance.now(); }
     att.refDir = nd.dir.slice(); att.prevTip = nd.entry ? nd.entry.slice() : nd.tip.slice(); att.lastDepthIn = 0;
-    haptic('needle', 0.3, 30);
+    buzz('skin');
   }
   if (!nd.inside && att.inside) { att.lastCode = -1; att.refDir = null; att.prevTip = null; }
   att.inside = nd.inside;
@@ -2017,12 +2103,17 @@ function trackNeedle() {
     let code = classifyP(q);
     if (i === n && nd.onBone) code = T.BONE;
     if (code !== att.lastCode) {
-      if (code === T.BONE) { att.bone++; haptic('needle', c.boneOK ? 0.5 : 1.0, 70); }
+      const was = att.lastCode;
+      if (code === T.BONE) { att.bone++; buzz('bone'); }
       else if (c.avoid.includes(code) || DANGER.includes(code)) {
-        const nm = nameP(code, q); att.hits[nm] = (att.hits[nm] || 0) + 1; haptic('needle', 0.6, 45);
-        if (code === T.LUNG) att.pleura = true;
-        if (code === T.CSF) att.canal = true;
-      } else if (code === c.target && app.coach) { haptic('needle', 0.35, 20); }
+        const nm = nameP(code, q); att.hits[nm] = (att.hits[nm] || 0) + 1;
+        if (code === T.NERVE || code === T.ROOT) { buzz('nerve'); warn(`Paraesthesia: the needle touched the ${nm}. Pull back 1–2 mm.`); }
+        else if (code === T.ART || code === T.ARTW || code === T.VEIN) buzz('vessel');
+        else if (code === T.LUNG) { att.pleura = true; buzz('danger'); warn('The needle went through the pleura: risk of pneumothorax. Withdraw now.'); }
+        else if (code === T.CSF) { att.canal = true; buzz('danger'); }
+        else buzz('pop');
+      } else if (code === c.target && app.coach) buzz('target');
+      else if (POP_CODES.includes(code) || (MUSCLE_CODES.includes(code) && was >= 0 && was !== code && [T.FAT, T.FATL, ...MUSCLE_CODES].includes(was))) buzz('pop');
     }
     att.lastCode = code;
   }
@@ -2030,7 +2121,7 @@ function trackNeedle() {
   if (c.id === 'isb' && !att.deep) {         // deep and medial: close to the foramen or the vertebral artery
     let near = VA_C ? SIM.chainDist(VA_C, nd.tip[0], nd.tip[1], nd.tip[2]) < 0.45 : false;
     for (const f of FORAMINA) if (!near && V.len(V.sub(nd.tip, f)) < 0.6) near = true;
-    if (near) { att.deep = true; haptic('needle', 0.8, 60); }
+    if (near) { att.deep = true; buzz('danger'); }
   }
   const depthIn = nd.entry ? V.len(V.sub(nd.tip, nd.entry)) : 0;
   if (c.mode === 'in' && depthIn > att.lastDepthIn + 0.004) {
@@ -2054,10 +2145,10 @@ function injectStep(dt) {
   if (pool && pool.code !== undefined) code = pool.code;          // still inside the structure that was injected
   if (code === T.ART || code === T.ARTW || code === T.VEIN) {
     att.vascular = nameP(code, tip);
-    setHint(`Blood in the syringe: the tip is in the ${att.vascular}. Stop, withdraw and redirect.`, 'bad'); haptic('needle', 0.8, 60); return;
+    setHint(`Blood in the syringe: the tip is in the ${att.vascular}. Stop, withdraw and redirect.`, 'bad'); buzz('danger'); return;
   }
-  if (code === T.LUNG) { att.pleura = true; setHint('Air in the syringe: the tip is through the pleura. Withdraw now and watch for pneumothorax.', 'bad'); haptic('needle', 1, 80); return; }
-  if (code === T.CSF) { att.canal = true; setHint('Clear fluid on aspiration: the tip is in the spinal canal. Stop immediately.', 'bad'); haptic('needle', 1, 80); return; }
+  if (code === T.LUNG) { att.pleura = true; setHint('Air in the syringe: the tip is through the pleura. Withdraw now and watch for pneumothorax.', 'bad'); buzz('danger'); return; }
+  if (code === T.CSF) { att.canal = true; setHint('Clear fluid on aspiration: the tip is in the spinal canal. Stop immediately.', 'bad'); buzz('danger'); return; }
   if (code === T.NERVE || code === T.ROOT) att.intraneural = pool ? pool.nm : nameP(code, tip);
   const hard = [T.TEND, T.LHBT, T.LIG, T.LAB, T.CART, T.CAPS, T.ACCAP, T.NERVE, T.ROOT].includes(code);
   const dv = Math.max(0, Math.min((hard ? 0.08 : c.rate) * dt, c.vol - att.vT - att.vW));
@@ -2111,7 +2202,8 @@ function finishAttempt() {
   if (success && lines.length === 0) lines.push('Clean injection: tip in view, one pass, fluid where it belongs.');
   else if (success) lines.unshift('The fluid spread in the target.');
   if (c.id === 'isb' && att.vT > 0) lines.push(`With ${tot.toFixed(0)} mL, expect the phrenic nerve to be blocked in many patients.`);
-  lastResult = { success, lines };
+  const mrRes = xr.active && xr.mode === 'immersive-ar' ? mr.attemptResult(att) : null;   // MR hook: time advancing, redirections, pressure, tracking losses
+  lastResult = { success, lines, mr: mrRes ? mrRes.text : '' };
   const el = $('#result');
   el.innerHTML = `<h3>${success ? 'On target' : 'Not yet on target'} <span class="badge ${success ? 'ok' : 'bad'}">${c.name}</span></h3>
     <div class="metrics">
@@ -2123,7 +2215,8 @@ function finishAttempt() {
       <div><b>${att.bone}</b><span>${c.boneOK ? 'touches on the bony floor' : 'bone contacts'}</span></div>
       <div><b>${secs} s</b><span>skin to finish</span></div>
     </div>
-    <ul>${lines.map(l => `<li>${l}</li>`).join('')}</ul>
+    ${mrRes ? `<div class="metrics">${mrRes.boxes.map(([v, l]) => `<div><b>${v}</b><span>${l}</span></div>`).join('')}</div>` : ''}
+    <ul>${lines.map(l => `<li>${l}</li>`).join('')}${mrRes ? mrRes.notes.map(l => `<li>${l}</li>`).join('') : ''}</ul>
     <div class="actions" style="margin-top:10px"><button class="btn primary" id="btnAgain2">New attempt</button></div>`;
   el.hidden = false;
   $('#btnAgain2').onclick = () => { againAttempt(); };
@@ -2446,7 +2539,9 @@ function placePatient(viewer, atPoint) {
 const inv = new THREE.Matrix4(), M = new THREE.Matrix4();
 const mr = createMR({ scene, patient, monitor, touchPanel: { mesh: panel, press: panelPressUV }, C, MX, setView,
   exit: () => { if (xr.session) xr.session.end(); }, fonts: { disp: DISP, mono: MONO }, setupEl: document.getElementById('mrSetup'),
-  look: { skinMat, skin: skinMesh, hide: [skinMesh, boneMesh, jointMesh, bursaMesh, lungMesh, organMesh, muscleMesh, tubes] } });
+  look: { skinMat, skin: skinMesh, hide: [skinMesh, boneMesh, jointMesh, bursaMesh, lungMesh, organMesh, muscleMesh, tubes] },
+  instruments: { needle: [shaft, hub, barrel], probe: probe3.children.filter(o => o !== beam) },   // S3: grey while tracking is lost
+  beam: { get: () => app.beam, set: setBeam }, coach: () => app.coach });
 const o = new THREE.Vector3(), ax = new THREE.Vector3(), az = new THREE.Vector3(), tmp = new THREE.Vector3();
 // controller pose: pointing ray (o, x, forward) or, for the pen grip, the handle (forward = out of the bottom of the handle)
 function poseLocal(src, frame, ref, grip) {
@@ -2467,7 +2562,7 @@ function setProbeW(faceW, bW, uW) {
 function setNeedleW(hubW, dW, lenCm = 8.9) {
   const hubL = toLocal(hubW), d = V.norm(dirLocal(dW));
   const prevEntry = app.needle && app.needle.inside ? app.needle.entry : null;
-  app.needle = finishNeedle({ tip: V.add(hubL, V.mul(d, lenCm)), dir: d, len: lenCm, entry: prevEntry });
+  app.needle = finishNeedle({ tip: V.add(hubL, V.mul(d, lenCm)), dir: d, len: lenCm, entry: prevEntry, wasOnBone: !!(app.needle && app.needle.onBone) });
 }
 function xrUpdate(frame, dt) {
   const ref = renderer.xr.getReferenceSpace(); const session = frame.session;
@@ -2486,7 +2581,8 @@ function xrUpdate(frame, dt) {
   xr.handsActive = !!(xr.probeHandSrc || xr.needleHandSrc);
   // probe
   const faceW = isMR ? mr.probeW() : null;   // MR hook: the calibrated matchbox face (smoothed); null = not calibrated
-  if (xr.probeSrc && faceW) setProbeW(faceW.faceW, faceW.bW, faceW.uW);
+  if (own && own.probeFrozen) { /* MR hook (S3): probe tracking lost: the probe stays where it was */ }
+  else if (xr.probeSrc && faceW) setProbeW(faceW.faceW, faceW.bW, faceW.uW);
   else if (xr.probeSrc) {
     const byHandle = xr.penProbe || isMR;   // MR without a probe calibration: the probe is held by its handle
     const P = poseLocal(xr.probeSrc, frame, ref, byHandle);
@@ -2500,7 +2596,8 @@ function xrUpdate(frame, dt) {
   // needle
   let handInject = null;
   const rodW = isMR ? mr.needleW() : null;   // MR: the calibrated rod (tip = needle tip), smoothed
-  if (xr.needleSrc && rodW) setNeedleW(rodW.hubW, rodW.dirW, rodW.lenCm);
+  if (own && own.needleFrozen) { /* MR hook (S3): needle tracking lost: the needle stays where it was */ }
+  else if (xr.needleSrc && rodW) setNeedleW(rodW.hubW, rodW.dirW, rodW.lenCm);
   else if (xr.needleSrc) {
     const P = poseLocal(xr.needleSrc, frame, ref, xr.penNeedle);
     if (P) setNeedleW(P.o.clone().addScaledVector(P.f, xr.penNeedle ? 0.065 : 0.025), P.f);
@@ -2519,7 +2616,7 @@ function xrUpdate(frame, dt) {
   const pressed = (src, i) => !!(src && src.gamepad && src.gamepad.buttons[i] && src.gamepad.buttons[i].pressed);
   const edge = (src, i) => { if (!src) return false; let st = xr.prev.get(src); if (!st) { st = []; xr.prev.set(src, st); } const now = pressed(src, i), was = !!st[i]; st[i] = now; return now && !was; };
   const N = xr.needleSrc, Pp = xr.probeSrc;
-  const trig = handInject !== null ? handInject : pressed(N, 0) && !(own && own.trigger);   // MR: not while calibrating or pointing at a panel
+  const trig = handInject !== null ? handInject : pressed(N, 0) && !(own && (own.trigger || own.needleFrozen));   // MR: not while calibrating, pointing at a panel or frozen
   if (trig !== app.injecting) { app.injecting = trig && !att.done; updateInjectBtn(); }
   const eA = edge(N, 4), eB = edge(N, 5);
   if (eA && !(own && own.ab)) finishAttempt();
@@ -2534,6 +2631,16 @@ function xrUpdate(frame, dt) {
     const ay = Pp.gamepad.axes[3], axx = Pp.gamepad.axes[2];
     if (Math.abs(ay) > 0.25) app.depth = Math.max(2, Math.min(8, app.depth - ay * dt * 2.2));   // push forward = deeper
     if (Math.abs(axx) > 0.25) app.gain = Math.max(0.4, Math.min(1.8, app.gain + axx * dt * 0.8));
+  }
+  if (isMR) {   // MR hook (S3): bone buzz while the rod is past the bone; numbers for the result card
+    const nd = app.needle;
+    if (nd && nd.onBone && nd.pastMM >= BONE.msgMM && performance.now() / 1000 - (buzzAt.bone || 0) > HAPTIC.bone.ms / 1000) buzz('boneBuzz');
+    let n = { inside: false };
+    if (nd && nd.inside && nd.entry && app.probe) {
+      const tp = SIM.tipInPlane(app.probe, nd, app.depth, beamHalf());
+      n = { inside: true, depthMM: V.len(V.sub(nd.tip, nd.entry)) * 10, under: Math.abs(tp.x) < FOOT / 2 - 0.1 && tp.z > 0, visible: tipVisible() };
+    }
+    mr.attemptStep(att, n, dt);
   }
 }
 
@@ -2633,6 +2740,15 @@ function buildScreenControls() {
   const vr = document.createElement('div'); vr.className = 'row';
   vr.innerHTML = '<span style="font-size:0.86rem;color:var(--muted)">3D view</span>';
   p.appendChild(vr); for (let i = viewSegs.length - 1; i >= 0; i--) if (!viewSegs[i].isConnected) viewSegs.splice(i, 1); makeViewSeg(vr);
+  // S3 beam thickness (all modes): only the part of the needle inside the slice shows. Training levels, not real probe data.
+  const br = document.createElement('div'); br.className = 'row';
+  br.innerHTML = '<span style="font-size:0.86rem;color:var(--muted)" title="Only the part of the needle inside this slice shows. Training levels, not real probe data.">Beam thickness</span>';
+  const bseg = document.createElement('div'); bseg.className = 'seg'; bseg.setAttribute('role', 'group'); bseg.setAttribute('aria-label', 'Beam thickness');
+  bseg.innerHTML = BEAM.order.map(k => `<button type="button" data-v="${k}" aria-pressed="${k === app.beam}">${BEAM.label[k]}</button>`).join('');
+  bseg.addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) { setBeam(b.dataset.v); drawMain(); } });
+  br.appendChild(bseg); p.appendChild(br);
+  for (let i = beamSegs.length - 1; i >= 0; i--) if (!beamSegs[i].isConnected) beamSegs.splice(i, 1);
+  beamSegs.push(bseg);
   const tg = document.createElement('div'); tg.className = 'toggles';
   const items = [['labels', 'Structure labels'], ['coach', 'Coach (tip location)'], ['doppler', 'Colour Doppler'], ['showTarget', 'Show target'], ['inSitu', 'Image in the 3D body'], ['seeThrough', 'See-through skin'], ['muscles', 'Muscles in 3D'], ['nerves', 'Nerves and vessels in 3D']];
   tg.innerHTML = items.map(([k, l]) => `<label><input type="checkbox" id="opt-${k}"> ${l}</label>`).join('');
@@ -2671,7 +2787,7 @@ function uiTick(now) {
   $('#barT').style.width = Math.min(100, 100 * att.vT / c.vol) + '%';
   $('#barW').style.width = Math.min(100 - Math.min(100, 100 * att.vT / c.vol), 100 * att.vW / c.vol) + '%';
   $('#volTxt').textContent = `${tot.toFixed(1)} of ${c.vol} mL injected`;
-  if (!app.injecting && !att.done && app.needle) {
+  if (!app.injecting && !att.done && app.needle && now > warnUntil) {   // S3: a paraesthesia / pleura warning stays a moment
     const nd = app.needle;
     if (!nd.inside) setHint(frameInfo.contact ? 'Find the target first, then bring the needle in under the probe.' : 'Bring the probe onto the skin.');
     else if (nd.onBone) setHint('The needle is touching bone. Withdraw a little and change the angle.', 'bad');

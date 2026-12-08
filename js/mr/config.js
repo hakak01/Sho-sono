@@ -1,4 +1,4 @@
-// MR constants for the probe (session S2). Plain numbers, no three.js.
+// Constants for the MR sessions (S2: probe, contact, pressure; S3: needle, beam thickness, haptics, bone stop, holes). Plain numbers, no three.js.
 // Every value marked TUNABLE can be changed after the headset test; the Node tests use these same values.
 
 /** Probe face calibration (matchbox on the cross of the block top). */
@@ -33,4 +33,59 @@ export const PRESS = {
   veinPerCmMM: 4,      // each cm deeper needs this much more pressure (mm)                                          TUNABLE
   veinWiden: 0.5,      // a fully closed vein is this much wider (0.5 = 1.5 × its width); the engine allows up to 0.6 TUNABLE
   hintClosed: 0.7,     // coach hint when a vein in view is more than this closed (0.7 = 70 %)                       TUNABLE
+};
+
+// ---------------------------------------------------------------- session S3: the needle in MR
+
+/**
+ * Beam thickness (ALL modes): the half-thickness of the image slice. Only the part of the needle inside the slice shows.
+ * Training levels, not claims about real probes. Saved in this browser under BEAM.key (not the MR key).
+ */
+export const BEAM = {
+  levels: { easy: 0.4, normal: 0.25, strict: 0.15 },   // cm: ±4, ±2.5, ±1.5 mm                                      TUNABLE
+  order: ['easy', 'normal', 'strict'],
+  label: { easy: 'Easy ±4 mm', normal: 'Normal ±2.5 mm', strict: 'Strict ±1.5 mm' },
+  def: 'normal',
+  key: 'sono.beam',
+  barMM: 8,            // the coach plane bar shows ± this many mm around the beam
+};
+
+/** Needle vibrations (needle controller only; the probe controller buzzes only during its calibration). i = 0–1, ms = length. */
+export const HAPTIC = {
+  skin:     { i: 0.25, ms: 15 },                        // skin entry: one light tick                                 TUNABLE
+  pop:      { i: 0.55, ms: 30, gapS: 0.25 },            // fascia / tendon / ligament / capsule: one short medium pulse TUNABLE
+  nerve:    { i: 1.0, ms: 35, gapS: 0.4 },              // nerve or root touch: sharp, strong, short                   TUNABLE
+  vessel:   { i: 0.7, ms: 30, n: 2, gapMs: 70, gapS: 0.5 }, // vessel puncture: two quick pulses                       TUNABLE
+  bone:     { i: 1.0, ms: 80 },                         // bone contact: one strong pulse ...                          TUNABLE
+  boneBuzz: { i: 0.12, ms: 60, gapS: 0.05 },            // ... then a gentle continuous buzz while the rod is past the bone (MR) TUNABLE
+  danger:   { i: 0.8, ms: 60 },                         // pleura, spinal canal, deep near the foramen, inject into a vessel
+  target:   { i: 0.3, ms: 20 },                         // coach on: the tip enters the target
+};
+
+/** Bone stop (the virtual needle stops on bone; the real rod can go on through the foam). */
+export const BONE = {
+  msgMM: 1,            // "Rod is X mm past bone, pull back" (and the MR buzz) from this much past the bone surface   TUNABLE
+  releaseMM: 1,        // once on bone, the tip stays on it until the rod is this much short of the bone (no flicker) TUNABLE
+  backCm: 0.04,        // the virtual tip stops this far before the bone surface (as before S3)
+  minCm: 0.05,         // shortest virtual needle
+};
+
+/** Tracking guard look (the GUARD limits themselves are in trackguard.js, copied from the knee app). */
+export const TRACK = { grey: 0x7d8a8f };
+
+/** Foam punctures map: where the rod went into the foam top (block frame, mm). */
+export const PUNCT = {
+  depthMM: 3,          // a hole is recorded when the rod tip is this deep below the foam top ...                    TUNABLE
+  rearmMM: 1,          // ... and the next one only after the tip came back out this far above it                  TUNABLE
+  mergeMM: 2,          // a new hole this close to a saved one is the same hole
+  max: 400,            // keep at most this many (oldest dropped)
+  dotMM: 4,            // dot size on the block top (mm)
+};
+
+/** MR result card: time advancing, pull-backs. */
+export const ATTEMPT = {
+  advMinMMs: 1,        // advancing = the tip goes deeper faster than this (mm/s, smoothed)                         TUNABLE
+  advTauS: 0.15,       // smoothing of that speed (s)
+  pullMM: 5,           // a redirection = withdraw more than this (mm) ...                                          TUNABLE
+  readvMM: 1,          // ... and then advance again by more than this (mm)                                         TUNABLE
 };

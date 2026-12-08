@@ -1,5 +1,7 @@
 // Mixed reality (MR) mode. S1: MR base, needle rod calibration, block calibration, patient placement on the block.
 // S2: probe face (matchbox) calibration, real contact / lift-off and pressure (js/mr/probecal.js, probecalmath.js, pressmath.js, config.js).
+// S3: tracking guard (trackguard.js: frozen, grey instruments + monitor warning), foam punctures map (puncturemath.js),
+//     monitor warnings (bone stop, pleura), beam thickness + plane bar buttons, MR numbers for the result card (needlemath.js).
 // index.html calls createMR(ctx) once and then only small hooks (see "MR hook" comments there).
 // Room = MR 'local-floor' (metres). Patient engine frame = cm, x = lateral, y = superior, z = anterior (right shoulder);
 // ctx.MX turns an engine vector into the right-handed scene axes the patient group uses (patient scale = (-0.01, 0.01, 0.01)).
@@ -14,7 +16,10 @@ import { CanvasPanel, layoutRows } from './mrpanel.js';
 import { ProbeCal } from './probecal.js';
 import { faceInRoom } from './probecalmath.js';
 import { realContact, engineOpt } from './pressmath.js';
-import { PRESS } from './config.js';
+import { PRESS, BEAM, BONE, TRACK, PUNCT, ATTEMPT } from './config.js';
+import { TrackGuard, reasonText } from './trackguard.js';
+import { FoamEntry, heightMM, toBlock, onTop, topCrossing, addPuncture, fromBlock } from './puncturemath.js';
+import { PullCounter, AdvanceMeter } from './needlemath.js';
 
 const FILTER = { minCutoffHz: 1.5, beta: 20 };   // One Euro settings of the knee app
 const LOOKS = ['hidden', 'ghost', 'solid'];
@@ -24,7 +29,8 @@ const SHIFT_CM = 2;
 
 /**
  * ctx = { scene, patient, monitor, touchPanel: { mesh, press(uv) }, C: () => case, MX, setView(k), exit(),
- *         look: { skinMat, skin: skin mesh, hide: [objects hidden in the HIDDEN look] }, fonts: { disp, mono }, setupEl (2D page container) }
+ *         look: { skinMat, skin: skin mesh, hide: [objects hidden in the HIDDEN look] }, fonts: { disp, mono }, setupEl (2D page container),
+ *         instruments: { needle: [meshes], probe: [meshes] } (greyed while frozen), beam: { get(), set(level) }, coach: () => bool }
  */
 export function createMR(ctx) {
   load();
@@ -34,6 +40,11 @@ export function createMR(ctx) {
   const filter = new PoseFilter();
   const probeFilter = new PoseFilter();   // the probe's own One Euro filter (separate from the needle's)
   const tmpP = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), tmpS = new THREE.Vector3();
+  // S3 tracking guard: one per instrument. Lost / jumped / frozen controller = that instrument stays where it was, grey.
+  const guard = { needle: new TrackGuard(), probe: new TrackGuard() };
+  let needleLost = false, probeLost = false, lostNew = 0;   // lostNew = losses since the last attemptStep
+  let foam = new FoamEntry(), clearArm = 0;                 // foam punctures; "Clear dots" needs a second press within 3 s
+  let st = null, stAtt = null;                              // MR numbers of the current attempt (result card)
   const M = new THREE.Matrix4(), Minv = new THREE.Matrix4(), Mp = new THREE.Matrix4();
 
   const rod = () => mrs.rods[needleHand()];
@@ -71,6 +82,34 @@ export function createMR(ctx) {
     const p4 = f.p2.map((x, i) => x + f.p3[i] - f.p1[i]);
     outlineLine.geometry.setFromPoints([v(f.p1), v(f.p2), v(p4), v(f.p3)]);
     [f.p1, f.p2, f.p3].forEach((p, i) => { dots[i].position.copy(v(p)); dots[i].lookAt(dots[i].position.clone().add(new THREE.Vector3(...f.up))); });
+    drawHoles();
+  }
+  // S3 foam holes: small dots on the block top where the rod went into the foam (Block tab: show / hide, clear)
+  const holes = new THREE.InstancedMesh(new THREE.CircleGeometry(PUNCT.dotMM / 2000, 16),
+    new THREE.MeshBasicMaterial({ color: 0xff7a5c, depthTest: false, transparent: true, opacity: 0.9, side: THREE.DoubleSide }), PUNCT.max);
+  holes.renderOrder = 6; holes.frustumCulled = false; holes.visible = false; holes.count = 0; ctx.scene.add(holes);
+  function drawHoles() {
+    const f = blockCal.frame, list = mrs.punctures;
+    holes.visible = !!(f && session && mrs.showHoles && list.length);
+    if (!holes.visible) return;
+    const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), new THREE.Vector3(...f.up)), one = new THREE.Vector3(1, 1, 1), m = new THREE.Matrix4();
+    list.forEach((ac, i) => holes.setMatrixAt(i, m.compose(new THREE.Vector3(...fromBlock(f, ac, 0.0015)), q, one)));
+    holes.count = list.length; holes.instanceMatrix.needsUpdate = true;
+  }
+  // S3: instruments turn grey while their controller's tracking is lost
+  const greyed = new Map();
+  function grey(list, on) {
+    for (const obj of list || []) obj.traverse(o => {
+      const mat = o.material;
+      if (!mat || !mat.color) return;
+      if (on && !greyed.has(mat)) { greyed.set(mat, mat.color.getHex()); mat.color.setHex(TRACK.grey); }
+      else if (!on && greyed.has(mat)) { mat.color.setHex(greyed.get(mat)); greyed.delete(mat); }
+    });
+  }
+  function greyAll() {
+    const I = ctx.instruments || {};
+    grey(I.needle, !!session && needleLost); grey(I.probe, !!session && probeLost);
+    tipMarker.material.color.setHex(session && needleLost ? TRACK.grey : 0x3fe07a);
   }
   const rayGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -1)]);
   const lasers = {};
@@ -125,6 +164,7 @@ export function createMR(ctx) {
     ctx.look.skin.visible = mrs.look !== 'hidden';   // the rest of updateMeshes() never sets the skin's visibility
     if (mrs.look === 'ghost') ctx.look.skinMat.opacity = GHOST_SKIN;
     else if (mrs.look === 'hidden') for (const m of ctx.look.hide) m.visible = false;
+    greyAll();
   }
 
   // ---------- needle rod ----------
@@ -168,6 +208,8 @@ export function createMR(ctx) {
     if (!blockCal.frame) out.push({ text: 'Calibrate the block first (Block tab): the probe is calibrated on the cross in the middle of the block top.', color: COLORS.ok });
     else if (pc.has && real) out.push(real.any ? { text: `On the foam: pressure ${real.pressMM.toFixed(0)} mm${real.f0 > 0.02 || real.f1 < 0.98 ? ' · one end lifted' : ''}.`, color: COLORS.good }
       : { text: real.over ? `Lifted: the face is ${Math.max(0, Math.min(real.hL, real.hR)).toFixed(0)} mm above the foam (contact ≤ ${PRESS.contactMM} mm).` : 'The probe is not over the block top.', color: '#9fb4ba' });
+    const bk = ctx.beam ? ctx.beam.get() : BEAM.def;
+    out.push({ text: `Beam thickness ${bk.toUpperCase()} (±${(BEAM.levels[bk] * 10).toFixed(1)} mm): only the part of the needle inside this slice shows. Plane bar ${mrs.planeBar ? 'ON' : 'OFF'}${ctx.coach && !ctx.coach() ? ' (needs Coach, which is off on the page)' : ''}.`, color: '#9fb4ba' });
     if (probeCal.msg) out.push({ text: probeCal.msg, color: probeCal.msgColor });
     return out;
   }
@@ -196,11 +238,17 @@ export function createMR(ctx) {
         lines.push({ text: blockCal.anchorText(), color: blockCal.anchorState === 'found' || blockCal.anchorState === 'new' ? '#9fb4ba' : COLORS.ok });
         for (const t of blockCal.frame.warnings) lines.push({ text: 'Warning: ' + t, color: COLORS.ok });
       } else lines.push({ text: 'Not calibrated yet: the patient floats in front of you. Calibrate the needle rod first, then touch the 3 stickers.', color: COLORS.ok });
+      const nh = mrs.punctures.length;
+      if (blockCal.frame) lines.push({ text: `Foam holes recorded: ${nh}${mrs.showHoles ? ' (dots on the block top)' : ''}. Use the Shift buttons (Patient tab) to work on fresh foam.`, color: '#9fb4ba' });
       if (blockCal.msg) lines.push({ text: blockCal.msg, color: blockCal.msgColor });
-      rows = [[{ id: 'calblock', label: 'Calibrate block' }, { id: 'checkblock', label: 'Check: touch\nsticker 1', off: !blockCal.frame }, { id: 'place', label: 'Place patient\non block', off: !blockCal.frame }]];
+      rows = [[{ id: 'calblock', label: 'Calibrate block' }, { id: 'checkblock', label: 'Check: touch\nsticker 1', off: !blockCal.frame }, { id: 'place', label: 'Place patient\non block', off: !blockCal.frame }],
+        [{ id: 'holes', label: `Holes: ${mrs.showHoles ? 'SHOWN' : 'HIDDEN'}`, on: mrs.showHoles, off: !blockCal.frame }, { id: 'clearholes', label: clearArm ? 'Press again\nto clear' : `Clear dots (${nh})`, off: !nh, tone: clearArm ? 'danger' : '' }]];
     } else if (ui.tab === 'probe') {
       lines = probeLines();
-      rows = [[{ id: 'calprobe', label: 'Calibrate probe\n(steps A and B)', off: !blockCal.frame }, { id: 'probecheck', label: 'Probe check', off: !blockCal.frame || !probeCalOf().has }]];
+      const bk = ctx.beam ? ctx.beam.get() : BEAM.def;
+      rows = [[{ id: 'calprobe', label: 'Calibrate probe\n(steps A and B)', off: !blockCal.frame }, { id: 'probecheck', label: 'Probe check', off: !blockCal.frame || !probeCalOf().has }],
+        [...BEAM.order.map(k => ({ id: 'beam-' + k, label: `Beam ${k[0].toUpperCase() + k.slice(1)}\n±${(BEAM.levels[k] * 10).toFixed(1).replace('.0', '')} mm`, on: bk === k })),
+          { id: 'planebar', label: `Plane bar\n${mrs.planeBar ? 'ON' : 'OFF'}`, on: mrs.planeBar }]];
     } else {
       const c = ctx.C(), turns = mrs.patient.turns[c.id] || 0, s = mrs.patient.shiftCm;
       lines = [{ text: c.full || c.name, bold: true, color: COLORS.text }];
@@ -233,6 +281,13 @@ export function createMR(ctx) {
     else if (id === 'checkblock') blockCal.check();
     else if (id === 'calprobe') probeCal.calibrate();
     else if (id === 'probecheck') probeCal.check();
+    else if (id.startsWith('beam-')) { if (ctx.beam) ctx.beam.set(id.slice(5)); }
+    else if (id === 'planebar') { mrs.planeBar = !mrs.planeBar; save(); }
+    else if (id === 'holes') { mrs.showHoles = !mrs.showHoles; save(); drawHoles(); }
+    else if (id === 'clearholes') {
+      if (clearArm && now - clearArm < 3) { mrs.punctures = []; save(); drawHoles(); clearArm = 0; blockCal.msg = 'Foam hole dots cleared.'; blockCal.msgColor = COLORS.good; }
+      else { clearArm = now; blockCal.msg = `Press "Press again to clear" within 3 s to delete ${mrs.punctures.length} dots (do this after you replace the top foam).`; blockCal.msgColor = COLORS.ok; }
+    }
     else if (id === 'place') placeNow(false);
     else if (id.startsWith('look-')) setLook(id.slice(5));
     else if (id === 'turn') { mrs.patient.turns[c.id] = ((mrs.patient.turns[c.id] || 0) + 1) % 4; save(); placeNow(false); }
@@ -242,7 +297,10 @@ export function createMR(ctx) {
       else if (k === 'head' || k === 'foot') sh.head += k === 'head' ? SHIFT_CM : -SHIFT_CM;
       else sh.far += k === 'far' ? SHIFT_CM : -SHIFT_CM;
       save(); placeNow(false);
-    } else if (id === 'probehand') { mrs.probeHand = mrs.probeHand === 'left' ? 'right' : 'left'; save(); filter.reset(); probeFilter.reset(); refresh2D(); }
+    } else if (id === 'probehand') {
+      mrs.probeHand = mrs.probeHand === 'left' ? 'right' : 'left'; save(); filter.reset(); probeFilter.reset();
+      guard.needle.reset(); guard.probe.reset(); needleLost = probeLost = false; refresh2D();
+    }
   }
 
   function pressHit(hit) {
@@ -259,47 +317,79 @@ export function createMR(ctx) {
     for (const s of frame.session.inputSources) if ((s.handedness === 'left' || s.handedness === 'right') && s.gamepad && !s.hand) srcs[s.handedness] = s;
     const nh = needleHand();
 
-    // needle: calibrated rod tip and direction from the RAW grip pose (calibration, stickers) and the SMOOTHED one (drawn needle)
-    needle = null;
-    let raw = null, rawTip = null;
+    if (clearArm && now - clearArm >= 3) { clearArm = 0; blockCal.msg = ''; }
+
+    // needle: calibrated rod tip and direction from the RAW grip pose (calibration, stickers) and the SMOOTHED one (drawn needle).
+    // S3 tracking guard: while the controller is lost / jumped / frozen the needle stays where it was (grey, no inject)
+    // until the tracking has been good again for GUARD.recoverS.
+    let raw = null, rawTip = null, nq = [0, 0, 0, 1];
     const ns = srcs[nh], pose = ns && ns.gripSpace ? frame.getPose(ns.gripSpace, ref) : null;
     if (pose) {
       const p = pose.transform.position, o = pose.transform.orientation;
-      raw = { R: quatToR(o.x, o.y, o.z, o.w), t: [p.x, p.y, p.z] };
+      raw = { R: quatToR(o.x, o.y, o.z, o.w), t: [p.x, p.y, p.z] }; nq = [o.x, o.y, o.z, o.w];
+      if (rod().hasTip) rawTip = needleFromRod(raw.R, raw.t, rod(), 0).tip;
+    }
+    const gn = guard.needle.step({ t: now, have: !!pose, emulated: !!(pose && pose.emulatedPosition), grip: raw ? raw.t : [0, 0, 0], q: nq, tip: rawTip || (raw ? raw.t : [0, 0, 0]) });
+    if (gn.change === 'lost') lostNew++;
+    const nWas = needleLost;
+    needleLost = gn.state !== 'ok';
+    if (!needleLost) {
+      if (nWas) filter.reset();   // back: go straight to the hand (no smoothing from the frozen pose)
+      needle = null;
       const r = rod();
-      if (r.hasTip) {
-        rawTip = needleFromRod(raw.R, raw.t, r, 0).tip;
+      if (pose && r.hasTip) {
+        const p = pose.transform.position, o = pose.transform.orientation;
         filter.update(tmpP.set(p.x, p.y, p.z), tmpQ.set(o.x, o.y, o.z, o.w), dt, FILTER.minCutoffHz, FILTER.beta, Math.hypot(...r.tipM));
         const fq = filter.quaternion, fp = filter.position;
         const n = needleFromRod(quatToR(fq.x, fq.y, fq.z, fq.w), [fp.x, fp.y, fp.z], r, lenCm() / 100);
         needle = { hubW: new THREE.Vector3(...n.hub), dirW: new THREE.Vector3(...n.dir), tipW: new THREE.Vector3(...n.tip), lenCm: lenCm() };
-      }
-    } else filter.reset();
+      } else if (!pose) filter.reset();
+    }
     tipMarker.visible = !!needle;
     if (needle) tipMarker.position.copy(needle.tipW);
     rodCal.update(now, raw);
     blockCal.update(now, rawTip);
 
+    // S3 foam punctures map: the rod tip went into the foam top (not while frozen or calibrating)
+    const bf = blockCal.frame;
+    if (bf && needle && !needleLost && !wizard()) {
+      const tip = needle.tipW.toArray(), d = needle.dirW.toArray();
+      if (foam.step(onTop(bf, toBlock(bf, tip)) ? heightMM(bf, tip) : 1e9)) {   // beside the block counts as out of the foam
+        const x = topCrossing(bf, tip, d);
+        if (x && onTop(bf, x)) { const r = addPuncture(mrs.punctures, x); if (r.added) { mrs.punctures = r.list; save(); drawHoles(); } }
+      }
+    }
+
     // probe: the calibrated matchbox face from the RAW grip pose (calibration) and the SMOOTHED one (image, contact, pressure)
-    probe = null; real = null;
-    let rawP = null;
+    let rawP = null, pq = [0, 0, 0, 1], rawFace = null;
+    const pc = probeCalOf();
     const ps = srcs[mrs.probeHand], ppose = ps && ps.gripSpace ? frame.getPose(ps.gripSpace, ref) : null;
     if (ppose) {
-      const p = ppose.transform.position, o = ppose.transform.orientation, pc = probeCalOf();
-      rawP = { R: quatToR(o.x, o.y, o.z, o.w), t: [p.x, p.y, p.z] };
-      if (pc.has) {
+      const p = ppose.transform.position, o = ppose.transform.orientation;
+      rawP = { R: quatToR(o.x, o.y, o.z, o.w), t: [p.x, p.y, p.z] }; pq = [o.x, o.y, o.z, o.w];
+      if (pc.has) rawFace = faceInRoom(rawP.R, rawP.t, pc).c;
+    }
+    const gpr = guard.probe.step({ t: now, have: !!ppose, emulated: !!(ppose && ppose.emulatedPosition), grip: rawP ? rawP.t : [0, 0, 0], q: pq, tip: rawFace || (rawP ? rawP.t : [0, 0, 0]) });
+    if (gpr.change === 'lost') lostNew++;
+    const pWas = probeLost;
+    probeLost = gpr.state !== 'ok';
+    if (!probeLost) {   // lost: the probe, its image, contact and pressure stay as they were
+      if (pWas) probeFilter.reset();
+      probe = null; real = null;
+      if (ppose && pc.has) {
+        const p = ppose.transform.position, o = ppose.transform.orientation;
         probeFilter.update(tmpP.set(p.x, p.y, p.z), tmpQ.set(o.x, o.y, o.z, o.w), dt, FILTER.minCutoffHz, FILTER.beta, Math.hypot(...pc.c));
         const fq = probeFilter.quaternion, fp = probeFilter.position;
         const f = faceInRoom(quatToR(fq.x, fq.y, fq.z, fq.w), [fp.x, fp.y, fp.z], pc);
         const uImg = f.u.map(x => -x);   // the marker end is the LEFT side of the image; the image runs left -> right along -u
         probe = { faceW: new THREE.Vector3(...f.c), bW: new THREE.Vector3(...f.b), uW: new THREE.Vector3(...uImg) };
         if (blockCal.frame) real = realContact(blockCal.frame, { c: f.c, uImg, e: f.e });
-      }
-    } else probeFilter.reset();
+      } else if (!ppose) probeFilter.reset();
+    }
     probeCal.update(now, rawP);
 
     // lasers, buttons, grabbing the screens
-    const w = wizard(), wh = w ? (w.usesProbe ? mrs.probeHand : nh) : null, out = { trigger: !!w, ab: !!w };   // wh = the hand whose trigger records
+    const w = wizard(), wh = w ? (w.usesProbe ? mrs.probeHand : nh) : null, out = { trigger: !!w, ab: !!w, needleFrozen: needleLost, probeFrozen: probeLost };   // wh = the hand whose trigger records
     const targets = [panel.mesh, ctx.touchPanel.mesh, ctx.monitor];
     let hover = '';
     for (const hand of ['left', 'right']) {
@@ -361,9 +451,66 @@ export function createMR(ctx) {
     return y + h + 40;
   }
 
+  // ---------- S3: warnings over the image on the monitor ----------
+  /** r = the image rectangle { ix, iy, iw } from drawScreen; a = { pastMM: rod past the bone surface, lung: tip through the pleura }. */
+  function drawAlerts(c, r, a) {
+    if (!session) return;
+    const msgs = [];
+    if (needleLost || probeLost) {
+      const both = needleLost && probeLost, g = needleLost ? guard.needle : guard.probe;
+      msgs.push({ text: `${both ? 'Probe and needle' : needleLost ? 'Needle' : 'Probe'} tracking lost — keep the controller${both ? 's' : ''} in view`,
+        sub: `(${reasonText(g.reason)}${needleLost ? '; inject is blocked' : ''})`, col: '#ffc04d' });
+    }
+    if (a && a.pastMM >= BONE.msgMM) msgs.push({ text: `Rod is ${a.pastMM.toFixed(0)} mm past bone, pull back`, col: '#ff6b6b' });
+    if (a && a.lung) msgs.push({ text: 'Through the pleura: risk of pneumothorax. Withdraw now.', col: '#ff6b6b' });
+    let y = r.iy + 34;
+    const F = ctx.fonts, x = r.ix + 10, w = r.iw - 20;
+    c.save(); c.textAlign = 'center'; c.textBaseline = 'middle';
+    for (const m of msgs) {
+      let fs = 26;
+      c.font = `700 ${fs}px ${F.disp}`;
+      while (fs > 15 && c.measureText(m.text).width > w - 20) { fs -= 1; c.font = `700 ${fs}px ${F.disp}`; }
+      const h = fs + 18 + (m.sub ? 22 : 0);
+      c.fillStyle = 'rgba(8,12,14,0.86)'; c.fillRect(x, y, w, h);
+      c.strokeStyle = m.col; c.lineWidth = 3; c.strokeRect(x + 1.5, y + 1.5, w - 3, h - 3);
+      c.fillStyle = m.col; c.fillText(m.text, x + w / 2, y + 9 + fs / 2);
+      if (m.sub) { c.font = `18px ${F.disp}`; c.fillStyle = '#cfdde2'; c.fillText(m.sub, x + w / 2, y + fs + 20); }
+      y += h + 8;
+    }
+    c.restore();
+  }
+
+  // ---------- S3: MR numbers for the result card ----------
+  /** Every MR frame: att = the current attempt (a new object = a new attempt); n = { inside, depthMM, under, visible } of the needle. */
+  function attemptStep(att, n, dt) {
+    if (att !== stAtt) { stAtt = att; st = { adv: new AdvanceMeter(), pull: new PullCounter(), pressMax: null, track: 0 }; }
+    const lost = lostNew; lostNew = 0;
+    if (!att || att.done || !session) return;
+    st.track += lost;
+    if (probe && real && real.any) st.pressMax = Math.max(st.pressMax || 0, real.pressMM);
+    if (!n || !n.inside) { st.adv.reset(); st.pull.reset(); return; }
+    st.adv.step(n.depthMM, n.under, n.visible, dt);
+    st.pull.step(n.depthMM);
+  }
+  /** { boxes: [[value, label]], notes: [text], text: one line for the monitor }, or null outside MR. */
+  function attemptResult(att) {
+    if (!session || !st || stAtt !== att) return null;
+    const pct = st.adv.pct(), p = st.pressMax, k = st.pull.count, tl = st.track;
+    const boxes = [[pct === null ? '—' : pct + '%', 'tip visible while advancing (time)'],
+      [String(k), `redirections (pull back > ${ATTEMPT.pullMM} mm, advance again)`],
+      [p === null ? '—' : p.toFixed(0) + ' mm', 'max probe pressure'],
+      [String(tl), 'tracking losses']];
+    const notes = [];
+    if (tl) notes.push(`Tracking was lost ${tl} time${tl > 1 ? 's' : ''}: keep both controllers where the headset cameras can see them.`);
+    if (p !== null && p > PRESS.lightMM) notes.push(`Firm probe pressure (up to ${p.toFixed(0)} mm) squeezes veins shut: ease off and look again before you inject.`);
+    const text = `MR: tip seen ${pct === null ? '—' : pct + '%'} of advancing · ${k} redirection${k === 1 ? '' : 's'} · max pressure ${p === null ? '—' : p.toFixed(0) + ' mm'} · ${tl} tracking loss${tl === 1 ? '' : 'es'}`;
+    return { boxes, notes, text };
+  }
+
   // ---------- session ----------
   function sessionStart(s) {
     session = s; lastVp = null; lastPlace = null; grab = null; needle = null; probe = null; real = null; filter.reset(); probeFilter.reset();
+    guard.needle.reset(); guard.probe.reset(); needleLost = probeLost = false; lostNew = 0; foam = new FoamEntry(); clearArm = 0;
     blockCal.sessionStart(s);
     panel.mesh.visible = true;
     ctx.setView(mrs.look === 'solid' ? 'patient' : 'image');
@@ -371,8 +518,9 @@ export function createMR(ctx) {
   }
   function sessionEnd() {
     session = null; grab = null; needle = null; probe = null; real = null;
+    needleLost = probeLost = false; greyAll();
     blockCal.sessionEnd(); rodCal.go('idle'); probeCal.cancel(); probeCal.msg = '';
-    panel.mesh.visible = false; tipMarker.visible = false; outline.visible = false; ctx.look.skin.visible = true;
+    panel.mesh.visible = false; tipMarker.visible = false; outline.visible = false; holes.visible = false; ctx.look.skin.visible = true;
     for (const h of ['left', 'right']) lasers[h].line.visible = false;
     refresh2D();
   }
@@ -408,7 +556,8 @@ export function createMR(ctx) {
     const b = mrs.block, blockTxt = b.has ? `Block: saved ${b.date}${b.anchorId ? ' with a Quest anchor' : ''}.` : 'Block: not calibrated.';
     const pc = probeCalOf(), probeTxt = pc.has ? `Probe face (${mrs.probeHand.toUpperCase()} controller): A/B ${pc.dCentreMM.toFixed(1)} mm, ${pc.dBeamDeg.toFixed(1)}° · ${pc.date}.`
       : `Probe face (${mrs.probeHand.toUpperCase()} controller): not calibrated.`;
-    status2D.textContent = `${rodTxt} ${blockTxt} ${probeTxt}${rodCal.msg && !session ? ' ' + rodCal.msg : ''}`;
+    const holeTxt = mrs.punctures.length ? ` Foam holes recorded: ${mrs.punctures.length}.` : '';
+    status2D.textContent = `${rodTxt} ${blockTxt} ${probeTxt}${holeTxt}${rodCal.msg && !session ? ' ' + rodCal.msg : ''}`;
   }
   build2D();
 
@@ -425,6 +574,12 @@ export function createMR(ctx) {
     drawPress,
     /** Coach hint text when a vein in view is pressed more than 70 % closed (info = the frame info from render), else ''. */
     veinHint: info => (session && probe && info && info.contact && info.veinMax > PRESS.hintClosed ? 'Ease the pressure: you are hiding the veins.' : ''),
+    /** S3: tracking-lost / bone / pleura warnings over the image on the monitor. */
+    drawAlerts,
+    /** S3: MR numbers for the result card: attemptStep every MR frame, attemptResult at the finish (null outside MR). */
+    attemptStep, attemptResult,
+    /** S3: the coach plane bar is switched on in the MR panel (it also needs coach on). */
+    planeBar: () => !!(session && mrs.planeBar),
     /** Put the patient on the block (and the monitor beyond it). false = no block calibrated. */
     placeOnBlock: withMonitor => placeNow(withMonitor),
     importKnee,
